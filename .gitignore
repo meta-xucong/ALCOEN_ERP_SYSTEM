@@ -43,13 +43,12 @@ data/erp.db
 .env
 .env.local
 
-# Uploads (keep directory but not files)
-static/uploads/products/*
-static/uploads/contracts/*
-static/uploads/contract_documents/*
-!static/uploads/products/.gitkeep
-!static/uploads/contracts/.gitkeep
-!static/uploads/contract_documents/.gitkeep
+# Server-local backups and uploaded content
+/backups/
+/app/static/uploads/
+/static/uploads/**
+!/static/uploads/**/
+!/static/uploads/**/.gitkeep
 
 # Exports
 exports/*.xlsx
