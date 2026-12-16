@@ -3,12 +3,11 @@
 提供ERP系统完整数据备份下载功能
 """
 import os
-import shutil
-import zipfile
 from datetime import datetime
-from flask import Blueprint, render_template, send_file, flash, redirect, url_for, current_app, session, request
+from flask import Blueprint, Response, render_template, flash, redirect, url_for, current_app, session, request
 from functools import wraps
 from flask import g
+from app.services.backup_service import BackupError, create_download
 
 backup_bp = Blueprint('backup', __name__, url_prefix='/backup')
 
@@ -93,87 +92,48 @@ def backup_page():
 @backup_bp.route('/download')
 @backup_admin_required
 def download_backup():
-    """下载完整数据备份"""
+    """Generate one temporary backup and remove it after the download closes."""
     try:
-        # 创建备份文件名
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        backup_filename = f'erp_backup_{timestamp}.zip'
-        backup_dir = get_backup_directory()
-        backup_path = os.path.join(backup_dir, backup_filename)
-        
-        # 创建ZIP文件
-        with zipfile.ZipFile(backup_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-            # 1. 备份数据库文件
-            data_dir = get_data_directory()
-            if os.path.exists(data_dir):
-                for root, dirs, files in os.walk(data_dir):
-                    for file in files:
-                        file_path = os.path.join(root, file)
-                        arcname = os.path.join('data', os.path.relpath(file_path, data_dir))
-                        zipf.write(file_path, arcname)
-            
-            # 2. 备份上传的文件（图片、PDF等）
-            uploads_dir = get_uploads_directory()
-            if os.path.exists(uploads_dir):
-                for root, dirs, files in os.walk(uploads_dir):
-                    for file in files:
-                        file_path = os.path.join(root, file)
-                        arcname = os.path.join('static', 'uploads', os.path.relpath(file_path, uploads_dir))
-                        zipf.write(file_path, arcname)
-            
-            # 3. 备份导出文件
-            exports_dir = get_exports_directory()
-            if os.path.exists(exports_dir):
-                for root, dirs, files in os.walk(exports_dir):
-                    for file in files:
-                        file_path = os.path.join(root, file)
-                        arcname = os.path.join('exports', os.path.relpath(file_path, exports_dir))
-                        zipf.write(file_path, arcname)
-            
-            # 4. 添加备份说明文件
-            readme_content = f"""ERP系统数据备份
-====================
-备份时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-备份文件名: {backup_filename}
-
-备份内容说明:
--------------
-data/           - 数据库文件 (SQLite)
-  - erp.db      - 主数据库文件
-  
-static/uploads/ - 上传的文件
-  - contracts/          - 合同相关图片
-  - contract_documents/ - 合同文档 (PDF, Word等)
-  - products/           - 产品图片
-  
-exports/        - 导出的Excel文件
-  - 对账单导出
-  - 发货单导出
-
-恢复说明:
----------
-1. 解压此备份文件到ERP系统根目录
-2. 确保覆盖以下目录:
-   - data/
-   - static/uploads/
-   - exports/
-3. 重启ERP服务即可恢复所有数据
-
-注意: 恢复数据前请先备份当前数据！
-"""
-            zipf.writestr('README.txt', readme_content)
-        
-        # 发送文件
-        return send_file(
-            backup_path,
-            as_attachment=True,
-            download_name=backup_filename,
-            mimetype='application/zip'
+        archive, lock = create_download(
+            get_backup_directory(), get_data_directory(),
+            get_uploads_directory(), get_exports_directory(),
         )
-        
-    except Exception as e:
-        flash(f'备份失败: {str(e)}', 'error')
+    except BackupError as exc:
+        flash(str(exc), 'error')
         return redirect(url_for('backup.backup_page'))
+    except Exception:
+        current_app.logger.exception('Backup creation failed')
+        flash('备份失败，请联系管理员查看日志。', 'error')
+        return redirect(url_for('backup.backup_page'))
+
+    def cleanup():
+        try:
+            if os.path.exists(archive):
+                os.unlink(archive)
+        finally:
+            lock.close()
+
+    def stream():
+        try:
+            with open(archive, 'rb') as source:
+                while True:
+                    chunk = source.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            cleanup()
+
+    try:
+        filename = 'erp_backup_' + datetime.now().strftime('%Y%m%d_%H%M%S') + '.zip'
+        response = Response(stream(), mimetype='application/zip')
+        response.headers['Content-Disposition'] = f'attachment; filename="{filename}"'
+        response.headers['Content-Length'] = os.path.getsize(archive)
+        response.call_on_close(cleanup)
+        return response
+    except BaseException:
+        cleanup()
+        raise
 
 
 @backup_bp.route('/cleanup', methods=['POST'])
@@ -183,17 +143,18 @@ def cleanup_backups():
     try:
         backup_dir = get_backup_directory()
         if os.path.exists(backup_dir):
-            # 删除超过7天的备份文件
+            # Preserve the three most recent legacy backups regardless of age.
             now = datetime.now()
             deleted_count = 0
-            
-            for filename in os.listdir(backup_dir):
-                if filename.startswith('erp_backup_') and filename.endswith('.zip'):
-                    file_path = os.path.join(backup_dir, filename)
-                    file_time = datetime.fromtimestamp(os.path.getctime(file_path))
-                    if (now - file_time).days > 7:
-                        os.remove(file_path)
-                        deleted_count += 1
+            candidates = [os.path.join(backup_dir, name) for name in os.listdir(backup_dir)
+                          if name.startswith('erp_backup_') and name.endswith('.zip')]
+            candidates = [path for path in candidates if os.path.isfile(path) and not os.path.islink(path)]
+            candidates.sort(key=os.path.getmtime, reverse=True)
+            for file_path in candidates[3:]:
+                file_time = datetime.fromtimestamp(os.path.getmtime(file_path))
+                if (now - file_time).days > 7:
+                    os.remove(file_path)
+                    deleted_count += 1
             
             flash(f'已清理 {deleted_count} 个旧备份文件', 'success')
         else:

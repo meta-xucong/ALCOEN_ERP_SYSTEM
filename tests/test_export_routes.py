@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from io import BytesIO
 from pathlib import Path
+import sqlite3
+import zipfile
 
 from openpyxl import load_workbook
 
@@ -249,7 +251,9 @@ def test_backup_download_returns_zip(app, client, login, base_data, tmp_path, mo
     for d in (data_dir, uploads_dir, exports_dir, backup_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    (data_dir / "erp.db").write_text("fake-db", encoding="utf-8")
+    with sqlite3.connect(data_dir / "erp.db") as connection:
+        connection.execute("CREATE TABLE test_data (value TEXT)")
+        connection.execute("INSERT INTO test_data VALUES ('snapshot')")
     (uploads_dir / "sample.txt").write_text("upload", encoding="utf-8")
     (exports_dir / "report.xlsx").write_text("export", encoding="utf-8")
 
@@ -263,7 +267,33 @@ def test_backup_download_returns_zip(app, client, login, base_data, tmp_path, mo
 
     assert resp.status_code == 200
     assert "application/zip" in resp.headers.get("Content-Type", "")
-    assert resp.data[:2] == b"PK"
+    with zipfile.ZipFile(BytesIO(resp.data)) as archive:
+        assert archive.testzip() is None
+        assert archive.read("static/uploads/sample.txt") == b"upload"
+        assert archive.read("exports/report.xlsx") == b"export"
+        restored = tmp_path / "restored.db"
+        restored.write_bytes(archive.read("data/erp.db"))
+    with sqlite3.connect(restored) as connection:
+        assert connection.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        assert connection.execute("SELECT value FROM test_data").fetchone() == ("snapshot",)
+    assert not list(backup_dir.glob("*.tmp"))
+    assert not list(backup_dir.glob("erp_backup_*.zip"))
 
-    backup_files = list(Path(backup_dir).glob("erp_backup_*.zip"))
-    assert backup_files
+
+def test_interrupted_backup_download_removes_temporary_file(app, client, login, base_data, tmp_path, monkeypatch):
+    import app.routes.backup as backup_routes
+
+    data, uploads, exports, backups = [tmp_path / name for name in ('data', 'uploads', 'exports', 'backups')]
+    for directory in (data, uploads, exports, backups):
+        directory.mkdir()
+    with sqlite3.connect(data / 'erp.db') as connection:
+        connection.execute('CREATE TABLE example (id INTEGER)')
+    (uploads / 'large.bin').write_bytes(bytes(range(256)) * 10000)
+    for name, path in [('get_data_directory', data), ('get_uploads_directory', uploads),
+                       ('get_exports_directory', exports), ('get_backup_directory', backups)]:
+        monkeypatch.setattr(backup_routes, name, lambda path=path: str(path))
+    login(base_data['superadmin_id'])
+    response = client.get('/backup/download', buffered=False)
+    assert response.status_code == 200
+    response.close()
+    assert not list(backups.glob('*.tmp'))
