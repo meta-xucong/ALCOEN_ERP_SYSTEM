@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from app import db
 from app.models import ContractFile
 from app.services.contract_service import ContractService
@@ -48,8 +50,11 @@ def test_delete_contract_file_ajax_returns_json_and_removes_record(app, client, 
         contract_id, file_id = _create_contract_with_file(base_data["owner_user_id"])
 
     login(base_data["owner_user_id"])
+    page = client.get(f"/contract/{contract_id}/edit")
+    version = re.search(r'name="edit_version" value="([^"]+)"', page.text)[1]
     resp = client.post(
         f"/contract/{contract_id}/file/{file_id}/delete",
+        data={"edit_version": version},
         headers={"X-Requested-With": "XMLHttpRequest", "Accept": "application/json"},
         follow_redirects=False,
     )

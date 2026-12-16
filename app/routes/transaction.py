@@ -8,6 +8,7 @@ from app.services.transaction_service import TransactionService
 from app.services.statement_service import StatementService
 from app.services.product_service import ProductService
 from app.utils.decorators import login_required, permission_required
+from app.services.contract_save import StaleEdit, edit_version, require_current_version
 from app import db
 
 transaction_bp = Blueprint('transaction', __name__)
@@ -180,6 +181,7 @@ def edit_transaction(id):
     
     if form.validate_on_submit():
         try:
+            require_current_version(transaction, request.form.get('edit_version'))
             # 编辑时不自动创建新产品，只更新交易记录
             product = ProductService.find_product_by_code(form.product_code.data)
             product_id = product.id if product else transaction.product_id
@@ -205,6 +207,9 @@ def edit_transaction(id):
             flash('交易记录更新成功！', 'success')
             return redirect(url_for('transaction.list_transactions'))
         
+        except StaleEdit as error:
+            db.session.rollback()
+            return str(error), 409, {'Content-Type': 'text/plain; charset=utf-8'}
         except Exception as e:
             db.session.rollback()
             flash(f'更新失败：{str(e)}', 'error')
@@ -213,6 +218,7 @@ def edit_transaction(id):
     return render_template('transaction/form.html',
                          form=form,
                          transaction=transaction,
+                         edit_version=request.form.get('edit_version') if request.method == 'POST' else edit_version(transaction),
                          title='编辑交易记录',
                          companies=companies)
 

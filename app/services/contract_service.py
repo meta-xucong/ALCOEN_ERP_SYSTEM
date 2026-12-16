@@ -193,7 +193,7 @@ class ContractService:
             raise e
     
     @staticmethod
-    def update_contract(contract_id: int, data: dict) -> Contract:
+    def update_contract(contract_id: int, data: dict, *, auto_commit: bool = True) -> Contract:
         """更新合同基础信息 [问题4] 支持归属人"""
         contract = Contract.query.get_or_404(contract_id)
         
@@ -229,14 +229,16 @@ class ContractService:
         if data.get('remark_append'):
             contract.append_remark(data['remark_append'])
         
-        db.session.commit()
+        if auto_commit:
+            db.session.commit()
         return contract
     
     @staticmethod
     def add_transaction(
         contract_id: int,
         transaction_data: dict,
-        is_new: bool = True
+        is_new: bool = True,
+        *, auto_commit: bool = True,
     ) -> Transaction:
         """
         向合同添加发货记录 [v1.3] 移除回款相关逻辑
@@ -336,15 +338,16 @@ class ContractService:
         product_code = cp.product_code if cp else transaction_data.get('product_code', '未知')
         contract.append_remark(f"添加发货记录: {product_code} x{quantity}")
         
-        db.session.commit()
-        
-        # 检查合同是否完成
-        ContractService.check_completion(contract_id)
+        db.session.flush()
+        if cp:
+            db.session.expire(cp, ["transactions"])
+        if auto_commit:
+            ContractService.check_completion(contract_id)
         
         return transaction
     
     @staticmethod
-    def add_payment_record(contract_id: int, payment_data: dict) -> 'PaymentRecord':
+    def add_payment_record(contract_id: int, payment_data: dict, *, auto_commit: bool = True) -> 'PaymentRecord':
         """
         向合同添加回款记录 [v1.3]
         
@@ -421,7 +424,7 @@ class ContractService:
             invoice_amount=invoice_amount,
             payment_date=payment_date,
             invoice_date=invoice_date,
-            handler=payment_data.get('handler', '').strip() or None,
+            handler=(payment_data.get('handler') or '').strip() or None,
             remark=payment_data.get('remark')
         )
         
@@ -437,10 +440,9 @@ class ContractService:
             summary_parts.append(f"开票 {invoice_amount:.2f}元")
         contract.append_remark(f"添加回款记录: {'，'.join(summary_parts)}")
         
-        db.session.commit()
-        
-        # 检查合同是否完成
-        ContractService.check_completion(contract_id)
+        db.session.flush()
+        if auto_commit:
+            ContractService.check_completion(contract_id)
         
         return payment
     
@@ -547,8 +549,11 @@ class ContractService:
         }
     
     @staticmethod
-    def check_completion(contract_id: int) -> dict:
+    def check_completion(contract_id: int, *, auto_commit: bool = True) -> dict:
         """[LOGIC-7] 检查合同完成状态，分别计算发货和回款状态"""
+        # Re-read relationship collections after inserts/deletes in this transaction.
+        db.session.flush()
+        db.session.expire_all()
         stats = ContractService.get_statistics(contract_id)
         contract = Contract.query.get(contract_id)
         
@@ -610,7 +615,8 @@ class ContractService:
             status_text = '不需要' if has_zero_value_exemption else {'completed': '完成', 'partial': '部分', 'pending': '未'}[payment_status]
             contract.append_remark(f"回款状态更新：{status_text}")
         
-        db.session.commit()
+        if auto_commit:
+            db.session.commit()
         
         return {
             'delivery_status': delivery_status,
@@ -846,7 +852,7 @@ class ContractService:
         return True
     
     @staticmethod
-    def add_contract_product(contract_id: int, data: dict) -> ContractProduct:
+    def add_contract_product(contract_id: int, data: dict, *, auto_commit: bool = True) -> ContractProduct:
         """向合同添加产品计划 - [v1.3] 自动创建新产品到产品库"""
         from app.models import Product
         from app.services.product_service import ProductService
@@ -908,6 +914,7 @@ class ContractService:
         
         db.session.add(cp)
         db.session.flush()
+        db.session.expire(contract, ["contract_products"])
         
         # 更新合同总价与实收/折扣
         old_total = ContractService._to_float2(contract.total_value)
@@ -925,11 +932,12 @@ class ContractService:
         action = "新建产品并添加" if is_new else "添加"
         contract.append_remark(f"{action}产品计划: {data['product_code']} x{quantity}")
         
-        db.session.commit()
+        if auto_commit:
+            db.session.commit()
         return cp
     
     @staticmethod
-    def update_contract_product(cp_id: int, data: dict) -> ContractProduct:
+    def update_contract_product(cp_id: int, data: dict, *, auto_commit: bool = True) -> ContractProduct:
         """[修复] 更新产品计划 - 移动到ContractService类中"""
         cp = ContractProduct.query.get_or_404(cp_id)
 
@@ -988,7 +996,7 @@ class ContractService:
         if 'remark' in data:
             cp.remark = data.get('remark')
         
-        db.session.commit()
+        db.session.flush()
         
         # 更新合同总价
         contract = Contract.query.get(cp.contract_id)
@@ -1006,12 +1014,13 @@ class ContractService:
             contract.actual_received_value = new_actual
             contract.discount_value = new_discount
             contract.append_remark(f"修改产品计划: {cp.product_code}")
-            db.session.commit()
+            if auto_commit:
+                db.session.commit()
         
         return cp
     
     @staticmethod
-    def delete_contract_product(cp_id: int) -> bool:
+    def delete_contract_product(cp_id: int, *, auto_commit: bool = True) -> bool:
         """[修复] 删除产品计划（检查是否有交易记录）- 移动到ContractService类中"""
         cp = ContractProduct.query.get_or_404(cp_id)
         
@@ -1021,10 +1030,12 @@ class ContractService:
         
         contract_id = cp.contract_id
         db.session.delete(cp)
+        db.session.flush()
         
         # 更新合同备注
         contract = Contract.query.get(contract_id)
         if contract:
+            db.session.expire(contract, ["contract_products"])
             old_total = ContractService._to_float2(contract.total_value)
             old_actual = ContractService._to_float2(
                 contract.actual_received_value if contract.actual_received_value is not None else old_total,
@@ -1039,7 +1050,8 @@ class ContractService:
             contract.discount_value = new_discount
             contract.append_remark(f"删除产品计划: {cp.product_code}")
         
-        db.session.commit()
+        if auto_commit:
+            db.session.commit()
         return True
     
     @staticmethod
@@ -1047,123 +1059,6 @@ class ContractService:
         """根据编号获取合同"""
         return Contract.query.filter_by(contract_no=contract_no).first()
     
-    @staticmethod
-    def upload_contract_images(contract_id: int, images: list):
-        """上传合同图片 [v1.3]
-        
-        Args:
-            contract_id: 合同ID
-            images: 图片文件列表
-        """
-        from app.models import ContractImage
-        from flask import current_app
-        import os
-        from werkzeug.utils import secure_filename
-        
-        contract = Contract.query.get_or_404(contract_id)
-        
-        # 确保上传目录存在 - 使用相对于项目根目录的路径 [v1.3修复]
-        upload_folder = os.path.join(current_app.root_path, '..', 'static', 'uploads', 'contracts', str(contract_id))
-        os.makedirs(upload_folder, exist_ok=True)
-        
-        upload_count = 0
-        for image in images:
-            if not image or not image.filename:
-                continue
-                
-            # 检查文件类型
-            if not image.filename.lower().endswith(('.png', '.jpg', '.jpeg', '.gif')):
-                continue
-            
-            # 安全文件名
-            filename = secure_filename(image.filename)
-            timestamp = datetime.now().strftime('%Y%m%d%H%M%S')
-            filename = f"{timestamp}_{filename}"
-            
-            # 保存文件
-            filepath = os.path.join(upload_folder, filename)
-            image.save(filepath)
-            
-            # 创建数据库记录 - 使用相对于static的路径
-            relative_path = os.path.join('uploads', 'contracts', str(contract_id), filename)
-            # 统一使用正斜杠
-            relative_path = relative_path.replace('\\', '/')
-            
-            contract_image = ContractImage(
-                contract_id=contract_id,
-                filename=filename,
-                filepath=relative_path,
-                file_type=image.content_type
-            )
-            db.session.add(contract_image)
-            upload_count += 1
-        
-        if upload_count > 0:
-            db.session.commit()
-            contract.append_remark(f"上传了 {upload_count} 张图片")
-            db.session.commit()
-    
-    @staticmethod
-    def upload_contract_documents(contract_id: int, documents: list):
-        """[v1.4] 上传合同文档（PDF、Word等）
-        
-        Args:
-            contract_id: 合同ID
-            documents: 文档文件列表
-        """
-        from app.models import ContractFile
-        from flask import current_app
-        import os
-        from werkzeug.utils import secure_filename
-        
-        contract = Contract.query.get_or_404(contract_id)
-        
-        # 确保上传目录存在
-        upload_folder = os.path.join(current_app.root_path, '..', 'static', 'uploads', 'contract_documents', str(contract_id))
-        os.makedirs(upload_folder, exist_ok=True)
-        
-        upload_count = 0
-        for doc in documents:
-            if not doc or not doc.filename:
-                continue
-            
-            # 获取文件扩展名
-            filename_lower = doc.filename.lower()
-            allowed_exts = ('.pdf', '.doc', '.docx', '.xls', '.xlsx', '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp')
-            if not any(filename_lower.endswith(ext) for ext in allowed_exts):
-                continue
-            
-            # 安全文件名
-            filename = secure_filename(doc.filename)
-            timestamp = datetime.now().strftime('%Y%m%d%H%M%S')
-            filename = f"{timestamp}_{filename}"
-            
-            # 保存文件
-            filepath = os.path.join(upload_folder, filename)
-            doc.save(filepath)
-            
-            # 获取文件大小
-            file_size = os.path.getsize(filepath)
-            
-            # 获取文件类型
-            file_type = filename_lower.split('.')[-1] if '.' in filename_lower else ''
-            
-            # 创建数据库记录
-            contract_file = ContractFile(
-                contract_id=contract_id,
-                filename=doc.filename,
-                filepath=filename,
-                file_type=file_type,
-                file_size=file_size
-            )
-            db.session.add(contract_file)
-            upload_count += 1
-        
-        if upload_count > 0:
-            db.session.commit()
-            contract.append_remark(f"上传了 {upload_count} 个合同文件")
-            db.session.commit()
-
 
 # [修复] ContractProductService 类保留但方法已移动到 ContractService
 class ContractProductService:

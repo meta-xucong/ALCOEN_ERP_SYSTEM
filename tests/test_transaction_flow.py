@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date
 
 
@@ -89,9 +90,12 @@ def test_edit_transaction_route_updates_record(app, client, login, base_data):
         product_id = product.id
 
     login(base_data["superadmin_id"])
+    page = client.get(f"/transaction/{tx_id}/edit")
+    version = re.search(r'name="edit_version" value="([^"]+)"', page.text)[1]
     resp = client.post(
         f"/transaction/{tx_id}/edit",
         data={
+            "edit_version": version,
             "company_name": "Acme Tx Updated",
             "product_select_mode": "manual",
             "product_id": str(product_id),

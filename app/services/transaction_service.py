@@ -3,6 +3,7 @@
 """
 from app import db
 from app.models import Transaction
+from app.services.contract_service import ContractService
 
 
 class TransactionService:
@@ -68,6 +69,8 @@ class TransactionService:
         transaction.contract_no = data.get('contract_no')
         transaction.remark = data.get('remark')
         
+        if transaction.contract_id:
+            ContractService.check_completion(transaction.contract_id, auto_commit=False)
         db.session.commit()
         
         return transaction
@@ -83,7 +86,10 @@ class TransactionService:
             是否删除成功
         """
         transaction = Transaction.query.get_or_404(transaction_id)
+        contract_id = transaction.contract_id
         db.session.delete(transaction)
+        if contract_id:
+            ContractService.check_completion(contract_id, auto_commit=False)
         db.session.commit()
         return True
     

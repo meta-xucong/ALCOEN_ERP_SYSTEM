@@ -1,0 +1,90 @@
+{% if contract is defined and contract %}
+<input type="hidden" name="edit_version" value="{{ edit_version }}">
+{% endif %}
+<div class="alert alert-danger" role="alert" tabindex="-1" id="save-problem" hidden>
+    <span></span>
+    <a href="" target="_blank" rel="noopener" class="alert-link ms-2" hidden>在新窗口打开最新版</a>
+</div>
+<script>
+function markRemoved(field, id) {
+    if (!id) return;
+    const marker = document.createElement('input');
+    marker.type = 'hidden';
+    marker.name = field;
+    marker.value = id;
+    document.getElementById('save-problem').closest('form').appendChild(marker);
+}
+
+function deleteExistingImage(id) {
+    if (!confirm('保存时删除这张图片？取消编辑将保留原图。')) return;
+    markRemoved('deleted_image_ids', id);
+    removeAttachmentPreview('existing-img-' + id, '张');
+}
+
+function removeAttachmentPreview(id, unit) {
+    const item = document.getElementById(id);
+    const group = item.parentElement;
+    item.remove();
+    group.parentElement.querySelector('label .badge').textContent = group.children.length + unit;
+}
+
+function checkSelection(input) {
+    const allowed = input.accept.split(',');
+    const invalid = Array.from(input.files).find(file =>
+        !file.size || !allowed.some(ext => file.name.toLowerCase().endsWith(ext)));
+    if (!invalid) return true;
+    alert('文件「' + invalid.name + '」为空或格式不支持，请重新选择这批附件。');
+    input.value = '';
+    return false;
+}
+
+// Keep the original inputs and File objects available after errors and conflicts.
+(function (form) {
+    const problem = form.querySelector('#save-problem');
+    const latest = problem.querySelector('a');
+    latest.href = location.href;
+    let saving = false;
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (saving) return;
+        saving = true;
+        const button = form.querySelector('[type="submit"]');
+        const original = button.innerHTML;
+        problem.hidden = true;
+        latest.hidden = true;
+        form.inert = true;
+        button.disabled = true;
+        button.textContent = '正在保存…';
+        try {
+            const body = new FormData(form);
+            body.delete('images');
+            body.delete('contract_documents');
+            for (const item of selectedFiles) body.append('images', item.file);
+            if (typeof selectedDocuments !== 'undefined') {
+                for (const item of selectedDocuments) body.append('contract_documents', item.file);
+            }
+            const response = await fetch(form.action || location.href, {
+                method: 'POST', body, headers: {'X-Requested-With': 'XMLHttpRequest'}
+            });
+            const result = await response.json().catch(() => null);
+            if (response.ok && result?.success && result.redirect) {
+                location.assign(result.redirect);
+                return;
+            }
+            latest.hidden = response.status !== 409;
+            problem.querySelector('span').textContent = result?.error ||
+                (response.status === 413 ? '附件过大，请减小后重试。' :
+                    '未能确认保存结果。请在新窗口核对登录状态和最新记录后重试。');
+        } catch (error) {
+            problem.querySelector('span').textContent = '未能确认保存结果，请核对网络和最新记录后重试。';
+        }
+        form.inert = false;
+        problem.hidden = false;
+        problem.focus();
+        problem.scrollIntoView({block: 'center'});
+        button.innerHTML = original;
+        button.disabled = false;
+        saving = false;
+    });
+})(document.currentScript.closest('form'));
+</script>

@@ -93,6 +93,7 @@
 
 <form method="POST" action="{% if contract %}{{ url_for('contract.edit_contract', id=contract.id, return_to=return_to|default(url_for('contract.list_contracts'))) }}{% endif %}" id="contractForm" enctype="multipart/form-data">
     {{ form.hidden_tag() }}
+    {% include 'contract/_save_controls.html' %}
     <datalist id="product-type-list">
         {% for product_type in product_types or [] %}
         <option value="{{ product_type }}"></option>
@@ -380,12 +381,12 @@
                         <label class="form-label">上传发票、发货单等图片</label>
                         <div class="input-group">
                             <input type="file" class="form-control" id="contract-images" 
-                                   multiple accept="image/*" onchange="handleImageSelect(this)">
+                                   multiple accept=".jpg,.jpeg,.png,.gif,.webp" onchange="handleImageSelect(this)">
                             <button type="button" class="btn btn-outline-secondary" onclick="clearNewImages()">
                                 <i class="bi bi-trash"></i>
                             </button>
                         </div>
-                        <div class="form-text">支持 jpg, png, gif 格式</div>
+                        <div class="form-text">支持 JPG、PNG、GIF、WebP，每次最多 10 张</div>
                     </div>
                     
                     <!-- 已有图片显示（编辑模式） -->
@@ -433,7 +434,7 @@
                         <label class="form-label">上传合同 PDF/文档</label>
                         <div class="input-group">
                             <input type="file" class="form-control" id="contract-documents" name="contract_documents"
-                                   multiple accept=".pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png" onchange="handleDocumentSelect(this)">
+                                   multiple accept=".pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png,.gif,.bmp,.webp" onchange="handleDocumentSelect(this)">
                             <button type="button" class="btn btn-outline-secondary" onclick="clearNewDocuments()">
                                 <i class="bi bi-trash"></i>
                             </button>
@@ -703,6 +704,10 @@
             <div class="col-md-2">
                 <label class="form-label">开票日期</label>
                 <input type="date" class="form-control" name="payment_{index}_invoice_date">
+                <label class="small text-warning-emphasis legacy-invoice" hidden>
+                    <input type="checkbox" name="payment_{index}_clear_invoice_date" value="1">
+                    清除历史开票日期
+                </label>
             </div>
             <div class="col-md-2">
                 <label class="form-label">经手人 *</label>
@@ -736,7 +741,8 @@
 let productCount = 0;
 let transactionCount = 0;
 let paymentCount = 0;
-let actualValueAutoFollow = true;
+// Preserve the saved amount while existing product rows are being restored.
+let actualValueAutoFollow = {{ 'true' if is_new else 'false' }};
 const currentUserDisplayName = {{ (current_user.real_name or current_user.username)|tojson }};
 
 function normalizeProductRowLayout(row) {
@@ -891,6 +897,7 @@ function clearInvoiceDateWhenUnbilled(row) {
     const invoiceDateInput = row.querySelector('[name$="_invoice_date"]');
     if (!invoiceAmountInput || !invoiceDateInput) return;
 
+    if (row.dataset.legacyInvoice === 'true') return;
     const invoiceAmount = toNumber(invoiceAmountInput.value, 0);
     if (invoiceAmountInput.value === '' || invoiceAmount <= 0) {
         invoiceDateInput.value = '';
@@ -1120,6 +1127,9 @@ function addProductRow() {
 
 function removeProductRow(btn) {
     const row = btn.closest('.product-row');
+    const saved = row.querySelector('input[type="hidden"][name$="_id"]');
+    if (saved && !confirm('保存时删除这条产品计划？')) return;
+    markRemoved('deleted_product_ids', saved?.value);
     row.remove();
     reindexProducts();
     updateTransactionProductOptions();
@@ -1583,6 +1593,7 @@ function updateAllPaymentProductOptions() {
 function removePaymentRow(btn) {
     if (confirm('确定要删除这条回款记录吗？')) {
         const row = btn.closest('.payment-row');
+        markRemoved('deleted_payment_ids', row.dataset.existingId);
         row.remove();
         reindexPayments();
     }
@@ -1791,8 +1802,8 @@ function handleImageSelect(input) {
         return;
     }
     
+    if (!checkSelection(input)) return;
     Array.from(input.files).forEach(file => {
-        if (!file.type.startsWith('image/')) return;
         
         fileIdCounter++;
         const fileId = fileIdCounter;
@@ -1845,51 +1856,14 @@ function clearNewImages() {
 function updateImageSection() {
     const section = document.getElementById('new-images-section');
     const countBadge = document.getElementById('new-image-count');
-    const filesContainer = document.getElementById('new-files-container');
     
     if (selectedFiles.length > 0) {
         section.style.display = 'block';
         countBadge.textContent = selectedFiles.length + '张';
         
-        // 更新隐藏的文件输入
-        filesContainer.innerHTML = '';
-        selectedFiles.forEach((item, index) => {
-            const dt = new DataTransfer();
-            dt.items.add(item.file);
-            const input = document.createElement('input');
-            input.type = 'file';
-            input.name = 'images';
-            input.style.display = 'none';
-            input.files = dt.files;
-            filesContainer.appendChild(input);
-        });
     } else {
         section.style.display = 'none';
-        filesContainer.innerHTML = '';
     }
-}
-
-function deleteExistingImage(imageId) {
-    if (!confirm('确定要删除这张已上传的图片吗？')) return;
-    
-    fetch(`/contract/api/delete-image/${imageId}`, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json'
-        }
-    })
-    .then(response => response.json())
-    .then(data => {
-        if (data.success) {
-            const div = document.getElementById(`existing-img-${imageId}`);
-            if (div) div.remove();
-        } else {
-            alert('删除失败：' + data.error);
-        }
-    })
-    .catch(error => {
-        alert('删除失败：' + error);
-    });
 }
 
 // 图片放大查看
@@ -2287,8 +2261,23 @@ function addPaymentRowWithData(data, isExisting = false) {
     if (handlerInput) handlerInput.value = payload.handler || currentUserDisplayName;
     if (remarkInput) remarkInput.value = payload.remark || '';
 
-    // Autofill and restored records provide initial values only; their amounts
-    // must remain independent after the row is rendered.
+    if (payload.id && payload.invoice_date && !(Number(payload.invoice_amount) > 0)) {
+        row.dataset.legacyInvoice = 'true';
+        const clear = row.querySelector('.legacy-invoice');
+        clear.hidden = false;
+        clear.querySelector('input').addEventListener('change', event => {
+            invoiceInput.disabled = event.target.checked;
+        });
+        invoiceAmountInput.addEventListener('input', () => {
+            if (Number(invoiceAmountInput.value) > 0) {
+                clear.querySelector('input').checked = false;
+                invoiceInput.disabled = false;
+                clear.hidden = true;
+            } else {
+                clear.hidden = false;
+            }
+        });
+    }
     bindPaymentRowBehavior(row, { autoFollowInvoice: false });
 
     paymentCount++;
@@ -2308,11 +2297,8 @@ function handleDocumentSelect(input) {
         return;
     }
     
-    const allowedTypes = ['.pdf', '.doc', '.docx', '.xls', '.xlsx', '.jpg', '.jpeg', '.png', '.gif'];
-    
+    if (!checkSelection(input)) return;
     Array.from(input.files).forEach(file => {
-        const ext = '.' + file.name.split('.').pop().toLowerCase();
-        if (!allowedTypes.includes(ext)) return;
         
         documentIdCounter++;
         const docId = documentIdCounter;
@@ -2346,13 +2332,14 @@ function addDocumentPreview(docId, file) {
     div.innerHTML = `
         <div>
             <i class="bi ${iconClass}"></i>
-            <span>${file.name}</span>
+            <span class="document-name"></span>
             <small class="text-muted">(${sizeText})</small>
         </div>
         <button type="button" class="btn btn-sm btn-outline-danger" onclick="removeNewDocument(${docId})">
             <i class="bi bi-trash"></i>
         </button>
     `;
+    div.querySelector('.document-name').textContent = file.name;
     container.appendChild(div);
 }
 
@@ -2375,66 +2362,20 @@ function clearNewDocuments() {
 function updateDocumentSection() {
     const section = document.getElementById('new-documents-section');
     const countBadge = document.getElementById('new-document-count');
-    const filesContainer = document.getElementById('new-document-files-container');
     
     if (selectedDocuments.length > 0) {
         section.style.display = 'block';
         countBadge.textContent = selectedDocuments.length + '个';
         
-        filesContainer.innerHTML = '';
-        selectedDocuments.forEach((item, index) => {
-            const dt = new DataTransfer();
-            dt.items.add(item.file);
-            const input = document.createElement('input');
-            input.type = 'file';
-            input.name = 'contract_documents';
-            input.style.display = 'none';
-            input.files = dt.files;
-            filesContainer.appendChild(input);
-        });
     } else {
         section.style.display = 'none';
-        filesContainer.innerHTML = '';
     }
 }
 
 function deleteExistingDocument(docId) {
-    if (!confirm('确定要删除这个已上传的合同文件吗？')) return;
-    
-    const contractId = '{{ contract.id if contract else 0 }}';
-    if (!contractId) return;
-    
-    fetch(`/contract/${contractId}/file/${docId}/delete`, {
-        method: 'POST',
-        headers: {
-            'X-Requested-With': 'XMLHttpRequest',
-            'Accept': 'application/json'
-        }
-    })
-    .then(async response => {
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok || !data.success) {
-            throw new Error(data.error || '删除失败');
-        }
-        const div = document.getElementById(`existing-doc-${docId}`);
-        if (div) div.remove();
-
-        const documentsContainer = document.getElementById('existing-documents');
-        if (documentsContainer) {
-            const remaining = documentsContainer.querySelectorAll('[id^="existing-doc-"]').length;
-            const countBadge = documentsContainer.parentElement?.querySelector('label .badge');
-            if (countBadge) {
-                countBadge.textContent = `${remaining}个`;
-            }
-            if (remaining === 0) {
-                const wrapper = documentsContainer.closest('.mb-3');
-                if (wrapper) wrapper.remove();
-            }
-        }
-    })
-    .catch(error => {
-        alert('删除失败：' + (error.message || error));
-    });
+    if (!confirm('保存时删除这个文件？取消编辑将保留原件。')) return;
+    markRemoved('deleted_document_ids', docId);
+    removeAttachmentPreview('existing-doc-' + docId, '个');
 }
 </script>
 {% endblock %}

@@ -9,6 +9,14 @@ from typing import Dict
 from app.services.contract_service import ContractService
 
 
+def _post_current_edit(client, url, *, data, **kwargs):
+    """Open a fresh edit page before posting, as the browser does."""
+    page = client.get(url)
+    assert page.status_code == 200
+    version = re.search(r'name="edit_version" value="([^"]+)"', page.text)[1]
+    return client.post(url, data=dict(data, edit_version=version), **kwargs)
+
+
 def _create_contract(owner_user_id: int):
     """Create a baseline contract with one product plan and return (contract, cp)."""
     from app.models import Contract
@@ -82,7 +90,7 @@ def test_edit_contract_preserves_four_decimal_product_price(app, client, login, 
         }
     )
 
-    resp = client.post(f"/contract/{contract_id}/edit", data=form_data, follow_redirects=False)
+    resp = _post_current_edit(client, f"/contract/{contract_id}/edit", data=form_data, follow_redirects=False)
     assert resp.status_code in (302, 303)
 
     with app.app_context():
@@ -198,7 +206,7 @@ def test_edit_contract_preserves_duplicate_product_plans_and_remarks(app, client
         "payment_count": "0",
     }
 
-    response = client.post(
+    response = _post_current_edit(client,
         f"/contract/{contract_id}/edit",
         data=form_data,
         follow_redirects=False,
@@ -216,7 +224,7 @@ def test_edit_contract_preserves_duplicate_product_plans_and_remarks(app, client
     # 第二次提交模拟再次打开编辑页后保存，备注仍应由各自产品计划保留。
     form_data["product_0_remark"] = "第一批备注-第二次编辑"
     form_data["product_1_remark"] = "第二批备注-第二次编辑"
-    response = client.post(
+    response = _post_current_edit(client,
         f"/contract/{contract_id}/edit",
         data=form_data,
         follow_redirects=False,
@@ -272,7 +280,7 @@ def test_edit_contract_matches_duplicate_product_plans_without_row_ids(
         contract_no = contract.contract_no
 
     login(base_data["superadmin_id"])
-    response = client.post(
+    response = _post_current_edit(client,
         f"/contract/{contract_id}/edit",
         data={
             "contract_no": contract_no,
@@ -329,7 +337,7 @@ def test_edit_contract_calculates_unit_price_from_product_total(app, client, log
         }
     )
 
-    resp = client.post(f"/contract/{contract_id}/edit", data=form_data, follow_redirects=False)
+    resp = _post_current_edit(client, f"/contract/{contract_id}/edit", data=form_data, follow_redirects=False)
     assert resp.status_code in (302, 303)
 
     with app.app_context():
@@ -369,7 +377,7 @@ def test_edit_contract_adds_transaction_and_payment(app, client, login, base_dat
             "payment_0_contract_product_id": cp_code,
         }
     )
-    resp = client.post(f"/contract/{contract_id}/edit", data=form_data, follow_redirects=False)
+    resp = _post_current_edit(client, f"/contract/{contract_id}/edit", data=form_data, follow_redirects=False)
 
     assert resp.status_code == 302
     assert f"/contract/{contract_id}" in resp.headers.get("Location", "")
@@ -461,7 +469,7 @@ def test_edit_contract_keeps_existing_rows_when_adding_new(app, client, login, b
             "payment_1_contract_product_id": cp_code,
         }
     )
-    resp = client.post(f"/contract/{contract_id}/edit", data=form_data, follow_redirects=False)
+    resp = _post_current_edit(client, f"/contract/{contract_id}/edit", data=form_data, follow_redirects=False)
 
     assert resp.status_code == 302
 
@@ -499,7 +507,7 @@ def test_edit_contract_accepts_invoice_only_payment_record(app, client, login, b
             "payment_0_contract_product_id": "",
         }
     )
-    resp = client.post(f"/contract/{contract_id}/edit", data=form_data, follow_redirects=False)
+    resp = _post_current_edit(client, f"/contract/{contract_id}/edit", data=form_data, follow_redirects=False)
 
     assert resp.status_code == 302
 
@@ -555,7 +563,7 @@ def test_edit_contract_clearing_invoice_amount_clears_invoice_date(
             "payment_0_contract_product_id": cp.product_code,
         }
     )
-    response = client.post(
+    response = _post_current_edit(client,
         f"/contract/{contract_id}/edit",
         data=form_data,
         follow_redirects=False,
@@ -590,7 +598,7 @@ def test_edit_contract_deletes_only_explicitly_marked_existing_rows(app, client,
             },
             is_new=True,
         )
-        ContractService.add_payment_record(
+        existing_payment = ContractService.add_payment_record(
             contract.id,
             {
                 "payment_amount": 40,
@@ -602,6 +610,7 @@ def test_edit_contract_deletes_only_explicitly_marked_existing_rows(app, client,
         )
         contract_id = contract.id
         existing_tx_id = existing_tx.id
+        payment_id = existing_payment.id
         form_data = _base_edit_form(contract, cp)
 
     login(base_data["superadmin_id"])
@@ -610,9 +619,10 @@ def test_edit_contract_deletes_only_explicitly_marked_existing_rows(app, client,
             "transaction_count": "0",
             "payment_count": "0",
             "deleted_transaction_ids": str(existing_tx_id),
+            "deleted_payment_ids": str(payment_id),
         }
     )
-    resp = client.post(f"/contract/{contract_id}/edit", data=form_data, follow_redirects=False)
+    resp = _post_current_edit(client, f"/contract/{contract_id}/edit", data=form_data, follow_redirects=False)
 
     assert resp.status_code == 302
 
@@ -744,7 +754,7 @@ def test_edit_contract_rebinds_existing_transaction_to_selected_product(app, cli
         "transaction_0_remark": "after switch",
         "payment_count": "0",
     }
-    resp = client.post(f"/contract/{contract_id}/edit", data=form_data, follow_redirects=False)
+    resp = _post_current_edit(client, f"/contract/{contract_id}/edit", data=form_data, follow_redirects=False)
 
     assert resp.status_code == 302
 
@@ -836,7 +846,7 @@ def test_edit_contract_updates_existing_product_plan_and_transaction_together(ap
         "transaction_0_remark": "tx edited",
         "payment_count": "0",
     }
-    resp = client.post(f"/contract/{contract_id}/edit", data=form_data, follow_redirects=False)
+    resp = _post_current_edit(client, f"/contract/{contract_id}/edit", data=form_data, follow_redirects=False)
 
     assert resp.status_code == 302
 
@@ -914,7 +924,7 @@ def test_logistics_edit_submit_with_autofill_payload_completes_delivery_status(a
         logistics_user_id = logistics_user.id
 
     login(logistics_user_id)
-    resp = client.post(
+    resp = _post_current_edit(client,
         f"/contract/{contract_id}/logistics-edit",
         data={
             "transaction_count": "2",
@@ -1010,7 +1020,7 @@ def test_logistics_edit_does_not_delete_history_when_existing_id_is_missing(
         logistics_user_id = logistics_user.id
 
     login(logistics_user_id)
-    response = client.post(
+    response = _post_current_edit(client,
         f"/contract/{contract_id}/logistics-edit",
         data={
             "transaction_count": "1",
@@ -1093,7 +1103,7 @@ def test_edit_contract_preserves_same_day_delivery_history_and_recalculates_stat
         }
     )
 
-    response = client.post(
+    response = _post_current_edit(client,
         f"/contract/{contract_id}/edit",
         data=form_data,
         follow_redirects=False,
@@ -1160,7 +1170,7 @@ def test_edit_contract_preserves_invoice_date_when_legacy_payload_omits_field(
         }
     )
 
-    response = client.post(
+    response = _post_current_edit(client,
         f"/contract/{contract_id}/edit",
         data=form_data,
         follow_redirects=False,
@@ -1240,7 +1250,7 @@ def test_edit_contract_keeps_duplicate_product_transaction_and_payment_links_sep
         transaction_id, payment_id = transaction.id, payment.id
 
     login(base_data["superadmin_id"])
-    response = client.post(
+    response = _post_current_edit(client,
         f"/contract/{contract_id}/edit",
         data={
             "contract_no": f"TEST-DUPLICATE-LINK-{base_data['owner_user_id']}",

@@ -13,8 +13,64 @@ from app.utils.excel_export import export_delivery_note_to_excel
 from app.models import Contract, ContractProduct, Transaction, PaymentRecord
 from app import db
 from app.utils.decorators import login_required, permission_required
+from app.services.contract_save import ContractAttachments, StaleEdit, edit_version, require_current_version
 
 contract_bp = Blueprint('contract', __name__, url_prefix='/contract')
+
+
+def _uses_save_json() -> bool:
+    """Identify saves made without navigating away from the edit form."""
+    return request.headers.get('X-Requested-With') == 'XMLHttpRequest'
+
+
+def _invalid_form(form):
+    """Return validation errors without replacing the editor's draft."""
+    errors = [message for messages in form.errors.values() for message in messages]
+    return jsonify(success=False, error='；'.join(errors) or '请检查表单必填项。'), 400
+
+
+def _save_failed(files, error):
+    """Roll back all parts of this save, including files written before the error."""
+    files.rollback()
+    status = 409 if isinstance(error, StaleEdit) else 400
+    if isinstance(error, ValueError):
+        message = str(error)
+    else:
+        current_app.logger.exception('合同保存失败')
+        message = '附件写入或数据库操作失败，本次修改未保存。请核对附件后重试。'
+        status = 500
+    if _uses_save_json():
+        return jsonify(success=False, error=message), status
+    if status == 409:
+        return message, status, {'Content-Type': 'text/plain; charset=utf-8'}
+    flash(f'保存失败：{message}', 'error')
+
+
+def _finish_save(contract, files, message, *, return_to=None, logistics=False):
+    """Commit the whole form once. Delete existing files only after commit."""
+    if request.form.getlist('deleted_document_ids') and (
+        logistics or not g.current_user.can_edit_contract_basic(contract)
+    ):
+        raise ValueError('您无权删除合同文件。')
+    for field, rows in [('deleted_image_ids', contract.images),
+                        ('deleted_document_ids', contract.contract_files)]:
+        pending = set(request.form.getlist(field))
+        for row in rows:
+            if str(row.id) in pending:
+                files.remove(row)
+                pending.remove(str(row.id))
+        if pending:
+            raise StaleEdit('附件列表已变更，未保存，请打开最新版核对。')
+    files.add(contract, request.files.getlist('images'), images=True)
+    if not logistics:
+        files.add(contract, request.files.getlist('contract_documents'), images=False)
+    destination = url_for('contract.view_contract', id=contract.id, return_to=return_to)
+    ContractService.check_completion(contract.id, auto_commit=False)
+    files.commit()
+    flash(message, 'success')
+    if _uses_save_json():
+        return jsonify(success=True, redirect=destination)
+    return redirect(destination)
 
 
 def _current_contract_list_url() -> str:
@@ -266,13 +322,17 @@ def _get_delivery_note_transactions(contract: Contract):
     ).all()
 
 
-def _extract_payment_row_payload(prefix: str, form_data, *, existing: bool = False):
+def _extract_payment_row_payload(prefix: str, form_data, *, existing=None):
     """提取并校验单条回款记录表单数据。"""
     invoice_amount_field = f'{prefix}invoice_amount'
     payment_amount = _to_float2_or_none(form_data.get(f'{prefix}amount'))
     invoice_amount = _to_float2_or_none(form_data.get(invoice_amount_field))
     invoice_amount_submitted = invoice_amount_field in form_data
-
+    if existing is not None:
+        if f'{prefix}amount' not in form_data:
+            payment_amount = existing.payment_amount
+        if not invoice_amount_submitted:
+            invoice_amount = existing.invoice_amount
     if payment_amount is not None and payment_amount < 0:
         raise ValueError("回款金额不能为负数")
     if invoice_amount is not None and invoice_amount < 0:
@@ -297,16 +357,24 @@ def _extract_payment_row_payload(prefix: str, form_data, *, existing: bool = Fal
         bool(contract_product_ref),
     ])
 
-    if payment_amount is None and invoice_amount is None:
-        if existing or has_meaningful_input:
+    historical_date = (existing is not None and existing.invoice_date
+                       and not (existing.invoice_amount or 0))
+    if payment_amount is None and invoice_amount is None and not historical_date:
+        if existing is not None or has_meaningful_input:
             raise ValueError("回款金额和开票金额至少填写一个")
         return None
 
-    invoice_date = (
-        None
-        if invoice_amount_submitted and (invoice_amount is None or invoice_amount <= 0)
-        else _parse_optional_date(invoice_date_raw)
-    )
+    if historical_date and form_data.get(f'{prefix}clear_invoice_date') == '1':
+        invoice_date = None
+    elif historical_date:
+        # A legacy invoice date may be the only evidence of an invoice.
+        invoice_date = _parse_optional_date(invoice_date_raw) or existing.invoice_date
+    elif invoice_amount_submitted and not invoice_amount:
+        invoice_date = None
+    elif existing is not None and f'{prefix}invoice_date' not in form_data:
+        invoice_date = existing.invoice_date
+    else:
+        invoice_date = _parse_optional_date(invoice_date_raw)
 
     return {
         'payment_amount': payment_amount,
@@ -399,6 +467,7 @@ def new_contract():
     product_form.product_id.choices = ProductService.get_product_choices()
     
     if form.validate_on_submit():
+        files = ContractAttachments()
         try:
             # 获取合同基础信息 [问题4] 添加归属人
             contract_data = {
@@ -435,13 +504,7 @@ def new_contract():
                     product_row_indices.append(i)
             
             if not products_data:
-                flash('请至少添加一种发货产品', 'error')
-                return render_template('contract/form.html',
-                                     form=form,
-                                     product_form=product_form,
-                                     transaction_form=transaction_form,
-                                     companies=StatementService.get_company_list(),
-                                     product_types=ProductService.get_product_types())
+                raise ValueError('请至少添加一种发货产品')
             
             # 处理部门/负责人 [v1.3] [v1.5] 简化逻辑，直接使用表单值
             department = request.form.get('department', '').strip()
@@ -459,7 +522,8 @@ def new_contract():
             contract_data['created_by_id'] = g.current_user.id
             
             # 创建合同
-            contract = ContractService.create_contract(contract_data, products_data)
+            contract = ContractService.create_contract(contract_data, products_data, auto_commit=False)
+            db.session.flush()
             created_contract_products = ContractProduct.query.filter_by(
                 contract_id=contract.id
             ).order_by(ContractProduct.id.asc()).all()
@@ -502,7 +566,7 @@ def new_contract():
                             'remark': request.form.get(f'{prefix}remark')
                         }
                         if transaction_data['quantity'] > 0:
-                            ContractService.add_transaction(contract.id, transaction_data)
+                            ContractService.add_transaction(contract.id, transaction_data, auto_commit=False)
             
             # 添加回款记录（如果有）[v1.3]
             payment_count = _to_non_negative_int(request.form.get('payment_count'), 0)
@@ -520,29 +584,15 @@ def new_contract():
                     payment_data['contract_product_id'] = contract_product.id if contract_product else None
                     if contract_product:
                         used_contract_product_ids.add(contract_product.id)
-                    ContractService.add_payment_record(contract.id, payment_data)
-            
-            # 处理图片上传 [v1.3]
-            images = request.files.getlist('images')
-            if images:
-                ContractService.upload_contract_images(contract.id, images)
-            
-            # [v1.4] 处理合同文件上传
-            contract_documents = request.files.getlist('contract_documents')
-            if contract_documents:
-                ContractService.upload_contract_documents(contract.id, contract_documents)
-            
-            flash(f'合同 {contract.contract_no} 创建成功！', 'success')
-            return redirect(url_for('contract.view_contract', id=contract.id))
-        
-        except ValueError as e:
-            # 合同编号重复等验证错误
-            db.session.rollback()
-            flash(f'创建失败：{str(e)}', 'error')
-        except Exception as e:
-            # 其他错误，确保回滚
-            db.session.rollback()
-            flash(f'创建失败：{str(e)}', 'error')
+                    ContractService.add_payment_record(contract.id, payment_data, auto_commit=False)
+
+            return _finish_save(contract, files, f'合同 {contract.contract_no} 创建成功！')
+        except Exception as error:
+            failure = _save_failed(files, error)
+            if failure:
+                return failure
+    elif request.method == 'POST' and _uses_save_json():
+        return _invalid_form(form)
     
     companies = StatementService.get_company_list()
     products = ProductService.get_all_products()
@@ -599,10 +649,6 @@ def view_contract(id):
         flash('您没有权限查看此合同', 'error')
         return redirect(url_for('contract.list_contracts'))
     
-    # [v1.5.2] 检查并更新合同完成状态
-    ContractService.check_completion(contract.id)
-    db.session.commit()
-    
     stats = ContractService.get_statistics(id)
     return_to = _safe_contract_list_return_url()
 
@@ -635,7 +681,9 @@ def edit_contract(id):
     ]
     
     if form.validate_on_submit():
+        files = ContractAttachments()
         try:
+            require_current_version(contract, request.form.get('edit_version'))
             # [v1.5.2] 导入依赖
             from app.models import PaymentRecord
             from datetime import datetime, timezone, timedelta
@@ -649,11 +697,12 @@ def edit_contract(id):
             actual_received_raw = request.form.get('actual_received_value')
             if actual_received_raw not in (None, ''):
                 contract_data['actual_received_value'] = _to_float2(actual_received_raw)
-            ContractService.update_contract(id, contract_data)
+            ContractService.update_contract(id, contract_data, auto_commit=False)
             
             # Handle product plan edits and additions.
             product_count = _to_non_negative_int(request.form.get('product_count'), 0)
             existing_product_ids = {cp.id for cp in contract.contract_products}
+            deleted_product_ids = {_to_int(v) for v in request.form.getlist('deleted_product_ids')}
             existing_products_by_code = {}
             for existing_cp in contract.contract_products:
                 existing_products_by_code.setdefault(existing_cp.product_code, []).append(existing_cp)
@@ -685,7 +734,7 @@ def edit_contract(id):
 
                 # 优先按前端提交的产品计划ID更新，避免修改产品编码时“保存后看似不生效”
                 if is_existing_contract_row:
-                    ContractService.update_contract_product(product_id, product_data)
+                    ContractService.update_contract_product(product_id, product_data, auto_commit=False)
                     submitted_product_ids.add(product_id)
                     product_row_map[i] = product_id
                     continue
@@ -697,12 +746,12 @@ def edit_contract(id):
                     (
                         candidate
                         for candidate in existing_products_by_code.get(product_code, [])
-                        if candidate.id not in submitted_product_ids
+                        if candidate.id not in submitted_product_ids and candidate.id not in deleted_product_ids
                     ),
                     None,
                 )
                 if existing_cp:
-                    ContractService.update_contract_product(existing_cp.id, product_data)
+                    ContractService.update_contract_product(existing_cp.id, product_data, auto_commit=False)
                     submitted_product_ids.add(existing_cp.id)
                     product_row_map[i] = existing_cp.id
                 else:
@@ -716,16 +765,14 @@ def edit_contract(id):
                         raise ValueError(
                             f"产品 {product_code} 需要填写产品类型"
                         )
-                    new_cp = ContractService.add_contract_product(id, product_data)
+                    new_cp = ContractService.add_contract_product(id, product_data, auto_commit=False)
                     submitted_product_ids.add(new_cp.id)
                     product_row_map[i] = new_cp.id
             
-            # 删除未被提交的产品计划（已被删除的）
-            for cp in contract.contract_products:
-                if cp.id not in submitted_product_ids:
-                    # 检查是否有交易记录，没有则删除
-                    if not cp.transactions:
-                        ContractService.delete_contract_product(cp.id)
+            # Missing fields never imply deletion, even if a browser submits only part of a form.
+            for cp_id in (deleted_product_ids & existing_product_ids) - submitted_product_ids:
+                if not ContractService.delete_contract_product(cp_id, auto_commit=False):
+                    raise ValueError('该产品仍有发货记录，不能直接删除。')
             
             # 处理发货记录 - 包括更新、新增和删除
             transaction_count = _to_non_negative_int(request.form.get('transaction_count'), 0)
@@ -860,7 +907,7 @@ def edit_contract(id):
                                 if delivery_batch_no is None:
                                     delivery_batch_no = _build_delivery_batch_no(contract)
                                     transaction_data['delivery_batch_no'] = delivery_batch_no
-                                trans = ContractService.add_transaction(id, transaction_data, is_new=True)
+                                trans = ContractService.add_transaction(id, transaction_data, is_new=True, auto_commit=False)
                                 current_app.logger.info(f"[v1.5.2] Transaction created: id={trans.id}")
                             except Exception as e:
                                 current_app.logger.error(f"[v1.5.2] Error adding trans: {e}")
@@ -896,7 +943,7 @@ def edit_contract(id):
                     if payment_id in existing_payment_ids:
                         payment = PaymentRecord.query.get(payment_id)
                         if payment:
-                            payment_data = _extract_payment_row_payload(prefix, request.form, existing=True)
+                            payment_data = _extract_payment_row_payload(prefix, request.form, existing=payment)
                             payment.payment_amount = payment_data['payment_amount']
                             payment.invoice_amount = payment_data['invoice_amount']
                             payment.payment_date = payment_data['payment_date']
@@ -948,10 +995,9 @@ def edit_contract(id):
                     )
                     db.session.add(new_payment)
             
-            # 删除未被提交的回款记录（已在页面上删除的）
-            # 仅删除“提交前已存在”的记录，避免误删本次新增记录
+            deleted_payment_ids = {_to_int(v) for v in request.form.getlist('deleted_payment_ids')}
             for payment in contract.payment_records:
-                if payment.id in existing_payment_ids and payment.id not in submitted_payment_ids:
+                if payment.id in deleted_payment_ids and payment.id not in submitted_payment_ids:
                     db.session.delete(payment)
             
             # 处理部门/负责人 [v1.3] [v1.5] 简化逻辑，直接使用表单值
@@ -965,31 +1011,13 @@ def edit_contract(id):
                 contract.manager = manager
             if department and manager:
                 contract.owner = f"{department} - {manager}"
-            db.session.commit()
-            
-            # 处理图片上传 [v1.3]
-            images = request.files.getlist('images')
-            if images:
-                ContractService.upload_contract_images(id, images)
-            
-            # [v1.4] 处理合同文件上传
-            contract_documents = request.files.getlist('contract_documents')
-            if contract_documents:
-                ContractService.upload_contract_documents(id, contract_documents)
-            
-            # [v1.5.2] 修复：更新合同发货/回款状态
-            ContractService.check_completion(contract.id)
-            db.session.commit()
-            
-            flash('合同更新成功！', 'success')
-            return redirect(url_for('contract.view_contract', id=id, return_to=return_to))
-        
-        except Exception as e:
-            db.session.rollback()
-            import traceback
-            current_app.logger.error(f"[v1.5.2] ERROR in edit_contract: {e}")
-            current_app.logger.error(traceback.format_exc())
-            flash(f'更新失败：{str(e)}', 'error')
+            return _finish_save(contract, files, '合同更新成功！', return_to=return_to)
+        except Exception as error:
+            failure = _save_failed(files, error)
+            if failure:
+                return failure
+    elif request.method == 'POST' and _uses_save_json():
+        return _invalid_form(form)
     
     stats = ContractService.get_statistics(id)
     companies = StatementService.get_company_list()
@@ -1015,6 +1043,7 @@ def edit_contract(id):
                          form=form,
                          transaction_form=transaction_form,
                          contract=contract,
+                         edit_version=request.form.get('edit_version') if request.method == 'POST' else edit_version(contract),
                          stats=stats,
                          companies=companies,
                          products=products,
@@ -1049,7 +1078,9 @@ def logistics_edit_contract(id):
         return redirect(url_for('contract.view_contract', id=id, return_to=return_to))
     
     if request.method == 'POST':
+        files = ContractAttachments()
         try:
+            require_current_version(contract, request.form.get('edit_version'))
             # 处理发货记录
             transaction_count = _to_non_negative_int(request.form.get('transaction_count'), 0)
             existing_transaction_ids = {
@@ -1211,32 +1242,18 @@ def logistics_edit_contract(id):
                         db.session.delete(item)
                     db.session.delete(trans)
             
-            # 处理图片上传
-            images = request.files.getlist('images')
-            if images:
-                ContractService.upload_contract_images(contract.id, images)
-            
-            # 追加备注
             contract.append_remark(f"物流经理 [{g.current_user.real_name or g.current_user.username}] 更新了发货记录")
-            
-            db.session.commit()
-            
-            # [v1.4] 更新合同发货状态
-            ContractService.check_completion(contract.id)
-            db.session.commit()
-            
-            flash('发货记录和附件保存成功！', 'success')
-            return redirect(
-                url_for('contract.view_contract', id=contract.id, return_to=return_to)
-            )
-        
-        except Exception as e:
-            db.session.rollback()
-            flash(f'保存失败：{str(e)}', 'error')
+            return _finish_save(contract, files, '发货记录和附件保存成功！',
+                                return_to=return_to, logistics=True)
+        except Exception as error:
+            failure = _save_failed(files, error)
+            if failure:
+                return failure
     
     return render_template(
         'contract/logistics_edit.html',
         contract=contract,
+        edit_version=request.form.get('edit_version') if request.method == 'POST' else edit_version(contract),
         return_to=return_to,
     )
 
@@ -1284,25 +1301,21 @@ def delete_contract_file(contract_id, file_id):
         flash(message, 'error')
         return redirect(url_for('contract.edit_contract', id=contract_id))
     
+    files = ContractAttachments()
     try:
-        # 删除物理文件
-        import os
-        from flask import current_app
-        file_path = os.path.join(current_app.root_path, '..', 'static', 'uploads', 'contract_documents', 
-                                 str(contract_id), contract_file.filepath)
-        if os.path.exists(file_path):
-            os.remove(file_path)
-        
-        # 删除数据库记录
+        require_current_version(contract, request.form.get('edit_version'))
         deleted_filename = contract_file.filename
-        db.session.delete(contract_file)
-        db.session.commit()
+        files.remove(contract_file)
+        files.commit()
         
         if is_ajax:
             return jsonify({'success': True, 'file_id': file_id, 'filename': deleted_filename})
         flash(f'文件 "{deleted_filename}" 删除成功！', 'success')
+    except StaleEdit as error:
+        files.rollback()
+        return jsonify(success=False, error=str(error)), 409
     except Exception as e:
-        db.session.rollback()
+        files.rollback()
         if is_ajax:
             return jsonify({'success': False, 'error': str(e)}), 500
         flash(f'删除失败：{str(e)}', 'error')
@@ -1322,7 +1335,8 @@ def download_contract_file(contract_id, file_id):
         return redirect(url_for('main.index'))
     
     contract_file = ContractFile.query.get_or_404(file_id)
-    
+    if contract_file.contract_id != contract_id:
+        return '文件与合同不匹配', 404
     # 检查查看权限
     if not g.current_user.can_view_contract(contract_file.contract):
         flash('您无权查看此合同文件！', 'error')
@@ -1332,7 +1346,7 @@ def download_contract_file(contract_id, file_id):
         import os
         from flask import current_app, send_file
         
-        file_path = os.path.join(current_app.root_path, '..', 'static', 'uploads', 'contract_documents',
+        file_path = os.path.join(current_app.static_folder, 'uploads', 'contract_documents',
                                  str(contract_id), contract_file.filepath)
         
         if not os.path.exists(file_path):
@@ -1426,15 +1440,14 @@ def api_delete_image(image_id):
         if not contract or not g.current_user.can_edit_contract(contract):
             return jsonify({'success': False, 'error': 'forbidden'}), 403
         
-        # 删除文件
-        import os
-        from flask import current_app
-        if os.path.exists(image.filepath):
-            os.remove(image.filepath)
-        # 删除数据库记录
-        db.session.delete(image)
-        db.session.commit()
+        files = ContractAttachments()
+        require_current_version(contract, request.form.get('edit_version'))
+        files.remove(image)
+        files.commit()
         return jsonify({'success': True})
+    except StaleEdit as error:
+        db.session.rollback()
+        return jsonify(success=False, error=str(error)), 409
     except Exception as e:
         db.session.rollback()
         return jsonify({'success': False, 'error': str(e)})

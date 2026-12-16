@@ -15,6 +15,9 @@
             <div class="card-body">
                 <form method="POST" action="" id="transaction_form">
                     {{ form.hidden_tag() }}
+                    {% if transaction %}
+                    <input type="hidden" name="edit_version" value="{{ edit_version }}">
+                    {% endif %}
                     
                     <!-- 公司名称 -->
                     <div class="mb-3">

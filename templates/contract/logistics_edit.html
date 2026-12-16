@@ -90,6 +90,7 @@
 </div>
 
 <form method="POST" action="{{ url_for('contract.logistics_edit_contract', id=contract.id, return_to=return_to|default(url_for('contract.list_contracts'))) }}" id="logisticsForm" enctype="multipart/form-data">
+    {% include 'contract/_save_controls.html' %}
     <!-- 发货记录（可编辑） -->
     <div class="card mb-4 border-info">
         <div class="card-header bg-info text-white d-flex justify-content-between align-items-center">
@@ -156,12 +157,12 @@
                 <label class="form-label">上传发货单、签收单等图片</label>
                 <div class="input-group">
                     <input type="file" class="form-control" id="contract-images" 
-                           multiple accept="image/*" onchange="handleImageSelect(this)">
+                           multiple accept=".jpg,.jpeg,.png,.gif,.webp" onchange="handleImageSelect(this)">
                     <button type="button" class="btn btn-outline-secondary" onclick="clearNewImages()">
                         <i class="bi bi-trash"></i> 清空待上传
                     </button>
                 </div>
-                <div class="form-text">支持 jpg, png, gif 格式，每次最多添加 10 张图片</div>
+                <div class="form-text">支持 JPG、PNG、GIF、WebP，每次最多 10 张</div>
             </div>
             
             <!-- 已有图片显示 -->
@@ -502,8 +503,8 @@ function handleImageSelect(input) {
         return;
     }
     
+    if (!checkSelection(input)) return;
     Array.from(input.files).forEach(file => {
-        if (!file.type.startsWith('image/')) return;
         
         fileIdCounter++;
         const fileId = fileIdCounter;
@@ -557,19 +558,6 @@ function updateImageSection() {
         section.style.display = 'none';
     }
     
-    // 更新隐藏的文件输入
-    const container = document.getElementById('new-files-container');
-    container.innerHTML = '';
-    selectedFiles.forEach((sf, index) => {
-        const dt = new DataTransfer();
-        dt.items.add(sf.file);
-        const input = document.createElement('input');
-        input.type = 'file';
-        input.name = `images`;
-        input.files = dt.files;
-        input.style.display = 'none';
-        container.appendChild(input);
-    });
 }
 
 function clearNewImages() {
@@ -579,28 +567,6 @@ function clearNewImages() {
     selectedFiles = [];
     document.getElementById('image-preview-container').innerHTML = '';
     updateImageSection();
-}
-
-function deleteExistingImage(imageId) {
-    if (!confirm('确定要删除这张已上传的图片吗？')) return;
-    
-    fetch(`/contract/api/delete-image/${imageId}`, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json'
-        }
-    })
-    .then(response => response.json())
-    .then(data => {
-        if (data.success) {
-            document.getElementById(`existing-img-${imageId}`).remove();
-        } else {
-            alert('删除失败：' + (data.error || '未知错误'));
-        }
-    })
-    .catch(error => {
-        alert('删除失败：' + error);
-    });
 }
 
 function openImageModal(src) {
