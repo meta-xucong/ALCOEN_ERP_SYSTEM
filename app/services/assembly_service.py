@@ -15,6 +15,10 @@ from sqlalchemy import func, or_
 from werkzeug.utils import secure_filename
 
 from app import db
+from app.services.quality_revision import (
+    detach_retired_batches, ensure_deletable, history_filter, protects_file, retain_revision,
+    reversal_quantity, stock_after_reversal, workflow_write,
+)
 from app.models import (
     ASSEMBLY_PRODUCT_LEVEL_DISPLAY,
     ASSEMBLY_STATUS_DISPLAY,
@@ -143,6 +147,9 @@ class AssemblyService:
     def _save_file_to_root(upload_root: str, file, subfolder: str) -> str:
         os.makedirs(os.path.join(upload_root, subfolder), exist_ok=True)
         safe_name = secure_filename(file.filename)
+        extension = AssemblyService._get_file_extension(file.filename)
+        if extension and not safe_name.lower().endswith('.' + extension):
+            safe_name = f'file.{extension}'
         filename = f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{secrets.token_hex(4)}_{safe_name}"
         target_path = os.path.join(upload_root, subfolder, filename)
         file.save(target_path)
@@ -190,7 +197,7 @@ class AssemblyService:
 
     @staticmethod
     def _remove_order_file(order_id: int, relative_path: str) -> None:
-        if not relative_path:
+        if not relative_path or protects_file(AssemblyOrder, order_id, relative_path):
             return
         filepath = os.path.join(AssemblyService.order_upload_root(order_id), relative_path)
         if os.path.exists(filepath):
@@ -351,10 +358,10 @@ class AssemblyService:
 
     @staticmethod
     def can_edit_order(user: User, order: AssemblyOrder) -> bool:
-        if user.is_superadmin:
-            return True
         if order.status not in ['draft', 'assembly_pending', 'rejected']:
             return False
+        if user.is_superadmin:
+            return True
         if user.ai_cats_is_manager:
             return user.has_ai_cats_permission('qc_work_order_edit')
         return user.has_ai_cats_identity('controller', 'assembly') and order.controller_id == user.id and user.has_ai_cats_permission('qc_work_order_edit')
@@ -395,6 +402,8 @@ class AssemblyService:
 
     @staticmethod
     def can_inspect_order(user: User, order: AssemblyOrder) -> bool:
+        if order.status not in ['assembly_completed', 'inspection_pending']:
+            return False
         if user.is_superadmin:
             return True
         if user.ai_cats_is_manager and user.has_ai_cats_permission('qc_inspection_perform'):
@@ -463,7 +472,10 @@ class AssemblyService:
 
     @staticmethod
     def can_cancel_acceptance_signature(user: User, order: AssemblyOrder, signer_role: str) -> bool:
-        if order.status not in ['inspection_completed', 'accepted']:
+        # Never fall back to the latest signature of a completed or legacy batch.
+        batch = order.active_acceptance_batch
+        if (order.status != 'inspection_completed' or not batch or batch.inventory_posted_at
+                or signer_role not in batch.signatures_by_role):
             return False
         if user.is_superadmin:
             return True
@@ -617,9 +629,12 @@ class AssemblyService:
         )
 
     @staticmethod
-    def get_inspection_list(user: User, keyword: str = None, page: int = 1):
+    def get_inspection_list(user: User, keyword: str = None, page: int = 1, view: str = 'pending'):
+        """Keep current and completed inspections in the same authorization scope."""
+        statuses = (['inspection_completed', 'accepted', 'rejected'] if view == 'history'
+                    else ['assembly_completed', 'inspection_pending'])
         query = AssemblyOrder.query.filter(
-            AssemblyOrder.status.in_(['assembly_completed', 'inspection_pending'])
+            history_filter(AssemblyOrder, statuses) if view == 'history' else AssemblyOrder.status.in_(statuses)
         )
         if not user.is_superadmin:
             if user.ai_cats_is_manager and AssemblyService.can_access_inspection(user):
@@ -638,7 +653,8 @@ class AssemblyService:
                     AssemblyOrder.product_name_snapshot.ilike(like_keyword),
                 )
             )
-        query = query.order_by(AssemblyOrder.assembly_submitted_at.desc(), AssemblyOrder.id.desc())
+        sort_date = AssemblyOrder.updated_at if view == 'history' else AssemblyOrder.assembly_submitted_at
+        query = query.order_by(sort_date.desc(), AssemblyOrder.id.desc())
         return query.paginate(
             page=page,
             per_page=current_app.config.get('ITEMS_PER_PAGE', 20),
@@ -1350,6 +1366,7 @@ class AssemblyService:
         order.inventory_posted_at = None
 
     @staticmethod
+    @workflow_write
     def apply_product_to_order(
         order_id: int,
         product_id: int,
@@ -1369,6 +1386,8 @@ class AssemblyService:
         if not product.assembly_sheet_attachments:
             raise ValueError('所选产品未配置装配单')
 
+        if order.inspection_records:
+            retain_revision(order, user, '重新同步产品', '原装配检测项目已替换')
         AssemblyService._reset_order_snapshot(order)
         order.product_id = product.id
         order.product_name_snapshot = product.product_name
@@ -1509,6 +1528,7 @@ class AssemblyService:
                 )
 
     @staticmethod
+    @workflow_write
     def submit_assembly(
         order_id: int,
         inspector_id: int,
@@ -1566,6 +1586,7 @@ class AssemblyService:
         return {record.attachment_id: record for record in order.inspection_records}
 
     @staticmethod
+    @workflow_write
     def submit_inspection(order_id: int, results: list[dict], user: User, final_submit: bool = True) -> AssemblyOrder:
         order = AssemblyOrder.query.get(order_id)
         if not order:
@@ -1659,6 +1680,7 @@ class AssemblyService:
                 db.session.delete(signature)
 
             if has_fail:
+                retain_revision(order, user, '检测不合格', '退回发起装配')
                 order.status = 'rejected'
                 order.rejected_at = datetime.now()
                 order.inspection_completed_at = None
@@ -1864,6 +1886,7 @@ class AssemblyService:
         return order
 
     @staticmethod
+    @workflow_write
     def start_outbound_batch(order_id: int, user: User) -> AssemblyOutboundBatch:
         order = AssemblyOutboundOrder.query.get(order_id)
         if not order:
@@ -1992,6 +2015,7 @@ class AssemblyService:
         )
 
     @staticmethod
+    @workflow_write
     def sign_outbound_batch(
         order_id: int,
         user: User,
@@ -2337,6 +2361,7 @@ class AssemblyService:
         return production_total, accepted_total
 
     @staticmethod
+    @workflow_write
     def start_acceptance_batch(order_id: int, user: User) -> AssemblyAcceptanceBatch:
         order = AssemblyOrder.query.get(order_id)
         if not order:
@@ -2528,7 +2553,7 @@ class AssemblyService:
                     )
         if order.product:
             product_stock_before = float(order.product.stock_quantity or 0)
-            order.product.stock_quantity = max(0.0, product_stock_before - accepted_quantity)
+            order.product.stock_quantity = stock_after_reversal(order.product, accepted_quantity)
             AssemblyService._add_product_stock_history(
                 order.product,
                 change_type='acceptance_reverse',
@@ -2573,17 +2598,21 @@ class AssemblyService:
 
     @staticmethod
     def _reverse_inventory_if_posted(order: AssemblyOrder, user: User | None = None) -> None:
+        required = reversal_quantity(order)
+        if required:
+            stock_after_reversal(order.product, required)
+            if not order.components or any(
+                not AssemblyService._component_inventory_item(c) for c in order.components
+            ):
+                raise ValueError('原装配组件不存在，无法完整恢复库存，请先核对组件流水。')
         if order.acceptance_batches:
             for batch in list(order.completed_acceptance_batches):
                 AssemblyService._reverse_acceptance_batch_inventory(batch, user)
             order.inventory_posted_at = None
             return
-        if not order.inventory_posted_at:
-            return
-        order.inventory_posted_at = None
-        AssemblyService.add_order_history(order, '库存恢复', '已撤销本装配单的工件扣减与产品入库', user)
 
     @staticmethod
+    @workflow_write
     def sign_acceptance(
         order_id: int,
         user: User,
@@ -2675,6 +2704,7 @@ class AssemblyService:
         return {'completed': False, 'message': '验收确认已提交，等待另一方确认'}
 
     @staticmethod
+    @workflow_write
     def cancel_acceptance_signature(order_id: int, signer_role: str, user: User) -> AssemblyOrder:
         order = AssemblyOrder.query.get(order_id)
         if not order:
@@ -2691,15 +2721,18 @@ class AssemblyService:
         if not signature:
             raise ValueError('该角色尚未完成验收确认')
         role_display = signature.signer_role_display
-        db.session.delete(signature)
-        db.session.flush()
-        if batch and not AssemblyAcceptanceSignature.query.filter_by(acceptance_batch_id=batch.id).first():
+        retain_revision(order, user, '取消验收确认', f'撤销{role_display}签字')
+        # Removing the last open batch cascades to its one signature exactly once.
+        if batch and len(batch.signatures) == 1:
             db.session.delete(batch)
+        else:
+            db.session.delete(signature)
         AssemblyService.add_order_history(order, '取消验收确认', f'{role_display}确认已取消', user)
         db.session.commit()
         return order
 
     @staticmethod
+    @workflow_write
     def rollback_acceptance(order_id: int, target: str, reason: str, user: User) -> AssemblyOrder:
         order = AssemblyOrder.query.get(order_id)
         if not order:
@@ -2713,14 +2746,16 @@ class AssemblyService:
         if not reason or not reason.strip():
             raise ValueError('请填写回退原因')
 
+        destination = '发起装配' if target == 'assembly' else '质量检测'
+        retain_revision(order, user, f'验收回退至{destination}', reason)
         AssemblyService._reverse_inventory_if_posted(order, user)
+        detach_retired_batches(order)
         AssemblyAcceptanceSignature.query.filter_by(order_id=order.id).delete()
         AssemblyAcceptanceBatch.query.filter_by(order_id=order.id).delete()
         order.accepted_at = None
         order.inventory_posted_at = None
 
         if target == 'assembly':
-            AssemblyService._delete_inspection_report_files(order)
             AssemblyInspectionRecord.query.filter_by(order_id=order.id).delete()
             order.status = 'assembly_pending'
             order.inspection_completed_at = None
@@ -2739,13 +2774,14 @@ class AssemblyService:
         return order
 
     @staticmethod
+    @workflow_write
     def delete_order(order_id: int, user: User) -> bool:
         order = AssemblyOrder.query.get(order_id)
         if not order:
             raise ValueError('装配单不存在')
         if not AssemblyService.can_delete_order(user, order):
             raise ValueError('没有权限删除该装配单')
-        AssemblyService._reverse_inventory_if_posted(order)
+        ensure_deletable(order)
         AssemblyService._delete_inspection_report_files(order)
         AssemblyService._delete_order_section_files(order)
         for attachment in order.attachments:

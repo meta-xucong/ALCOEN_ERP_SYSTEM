@@ -22,7 +22,9 @@
 
 <div class="card border-0 shadow-sm mb-4">
     <div class="card-body">
+        {% include 'qc/_history_tabs.html' %}
         <form method="GET" class="row g-3 align-items-end">
+            {% if view is defined %}<input type="hidden" name="view" value="{{ view }}">{% endif %}
             <div class="col-md-6">
                 <label class="form-label">关键词</label>
                 <input type="text" name="keyword" class="form-control" value="{{ keyword }}" placeholder="批次号 / 研究项目">
@@ -55,7 +57,7 @@
                     {% set status_info = batch.get_status_display() %}
                     <tr>
                         <td class="fw-semibold">
-                            <a href="{{ url_for(detail_endpoint, batch_id=batch.id) }}">{{ batch.batch_no }}</a>
+                            <a href="{{ url_for(detail_endpoint, batch_id=batch.id, view='history' if view|default('') == 'history' else none) }}">{{ batch.batch_no }}</a>
                         </td>
                         <td>{{ batch.project_display_name }}</td>
                         <td>{{ batch.researcher.real_name or batch.researcher.username }}</td>
@@ -77,21 +79,21 @@
         <nav>
             <ul class="pagination mb-0 justify-content-center">
                 {% if pagination.has_prev %}
-                <li class="page-item"><a class="page-link" href="{{ url_for(request.endpoint, page=pagination.prev_num, keyword=keyword) }}">上一页</a></li>
+                <li class="page-item"><a class="page-link" href="{{ url_for(request.endpoint, view=view|default(none), page=pagination.prev_num, keyword=keyword) }}">上一页</a></li>
                 {% else %}
                 <li class="page-item disabled"><span class="page-link">上一页</span></li>
                 {% endif %}
                 {% for page_num in pagination.iter_pages(left_edge=1, right_edge=1, left_current=1, right_current=1) %}
                     {% if page_num %}
                         <li class="page-item {% if page_num == pagination.page %}active{% endif %}">
-                            <a class="page-link" href="{{ url_for(request.endpoint, page=page_num, keyword=keyword) }}">{{ page_num }}</a>
+                            <a class="page-link" href="{{ url_for(request.endpoint, view=view|default(none), page=page_num, keyword=keyword) }}">{{ page_num }}</a>
                         </li>
                     {% else %}
                         <li class="page-item disabled"><span class="page-link">…</span></li>
                     {% endif %}
                 {% endfor %}
                 {% if pagination.has_next %}
-                <li class="page-item"><a class="page-link" href="{{ url_for(request.endpoint, page=pagination.next_num, keyword=keyword) }}">下一页</a></li>
+                <li class="page-item"><a class="page-link" href="{{ url_for(request.endpoint, view=view|default(none), page=pagination.next_num, keyword=keyword) }}">下一页</a></li>
                 {% else %}
                 <li class="page-item disabled"><span class="page-link">下一页</span></li>
                 {% endif %}

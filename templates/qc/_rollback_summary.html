@@ -1,0 +1,25 @@
+{% set research = batch is defined and order is not defined %}
+{% set subject = batch if research else order %}
+{% set entries = subject.review_records if research else subject.inspection_records %}
+<div class="alert alert-warning small text-break">
+    <strong>回退会撤销当前验收</strong>
+    <div>本轮 {{ subject.signatures|length }} 次签字{% if not research %}、{{ subject.acceptance_batches|length }} 个验收批次{% endif %}将失效，原记录可在“历史凭证”中复查。</div>
+    {% if not research %}
+        {% set posted = subject.acceptance_batches|selectattr('inventory_posted_at')|list %}
+        {% if posted %}
+        <div>需扣回已入库数量 {{ '%g'|format(posted|sum(attribute='accepted_quantity')) }}{% if subject.product_name_snapshot is defined %}，并恢复已扣配件{% endif %}。库存不足时整单不回退。</div>
+        {% elif subject.inventory_posted_at %}
+        <div>旧单据没有入库批次，将先核对库存依据。无法确认时会停止回退。</div>
+        {% endif %}
+        <div>回到质量检测时沿用原检测资料供复核。回到前一环节时需重新检测。</div>
+    {% endif %}
+    {% if entries %}
+    <details class="mt-1">
+        <summary>将保留 {{ entries|length }} 项{{ '审批' if research else '检测' }}资料</summary>
+        {% for entry in entries %}
+        <div>{{ entry.attachment.display_title if entry.attachment else '原项目' }} ·
+             {{ (entry.feedback_filename if research else entry.report_filename) or '无附加文件' }}</div>
+        {% endfor %}
+    </details>
+    {% endif %}
+</div>

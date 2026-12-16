@@ -60,7 +60,7 @@
         {% set status_info = order.get_status_display() %}
         <span class="badge {{ status_info.badge }} fs-6">{{ status_info.text }}</span>
     </h1>
-    <a href="{{ url_for('qc.assembly_inspection_list') }}" class="btn btn-outline-secondary">
+    <a href="{{ url_for('qc.assembly_inspection_list', view='history' if order.status in ['inspection_completed', 'accepted', 'rejected'] else 'pending') }}" class="btn btn-outline-secondary">
         <i class="bi bi-arrow-left"></i> 返回列表
     </a>
 </div>
@@ -91,11 +91,9 @@
     </div>
 </div>
 
-{% set can_inspect = current_user.is_superadmin or (
-    current_user.ai_cats_is_manager and current_user.has_ai_cats_permission('qc_inspection_perform') and order.status in ['assembly_completed', 'inspection_pending']
-) or (
-    current_user.has_ai_cats_identity('supplier', 'assembly') and current_user.has_ai_cats_permission('qc_inspection_perform') and order.inspector_id == current_user.id and order.status in ['assembly_completed', 'inspection_pending']
-) %}
+{% if order.status in ['inspection_completed', 'accepted', 'rejected'] %}
+<div class="alert alert-info">检测历史 · 本轮检测已结束，资料仅供查看。</div>
+{% endif %}
 
 <form method="POST" enctype="multipart/form-data" id="assemblyInspectionForm">
     {% for attachment in order.ordered_attachments %}

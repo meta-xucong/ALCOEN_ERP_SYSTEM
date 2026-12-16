@@ -1,0 +1,53 @@
+{% set versions = revisions_for(record_owner).all() %}
+{% if versions %}
+<section class="card mt-4 mb-3" aria-label="历史凭证">
+    <div class="card-header d-flex align-items-center gap-2">
+        <i class="bi bi-archive"></i><h5 class="mb-0">历史凭证</h5>
+        <span class="badge bg-secondary">{{ versions|length }}</span>
+    </div>
+    <div class="card-body">
+        <p class="text-muted small mb-2">以下为操作发生时保留的资料，仅供复核。当前检测和验收结果以本轮记录为准。</p>
+        {% for version in versions %}
+        {% set evidence = version.evidence %}
+        <details class="border rounded p-3 mb-2">
+            <summary>
+                <span class="badge bg-secondary">历史快照</span>
+                <strong>{{ version.action }}</strong> · {{ version.created_at.strftime('%Y-%m-%d %H:%M:%S') }} · {{ version.operator_name }}
+                <span class="small text-muted ms-2">{{ evidence.records|length }} 项记录 · {{ evidence.signatures|length }} 次签字</span>
+            </summary>
+            <p class="mt-3 mb-1">{{ evidence.batch_no }} · {{ evidence.name }} · 数量 {{ '%g'|format(evidence.quantity or 0) }}</p>
+            <div class="mb-2 text-break">{{ version.reason }}</div>
+            {% if evidence.accepted %}<p class="small">原验收时间 {{ evidence.accepted }}</p>{% endif %}
+            {% for b in evidence.batches %}
+            <div class="mb-1">原批次 #{{ b.number }} · 生产 {{ '%g'|format(b.production) }} · 合格 {{ '%g'|format(b.accepted) }}
+                · {{ '入库于 ' ~ b.posted if b.posted else '未入库' }}</div>
+            {% endfor %}
+            {% for sig in evidence.signatures %}
+            <div class="small mb-1">
+                {% if sig.batch %}原批次 #{{ sig.batch }} · {% endif %}{{ sig.role }} · {{ sig.signer }} · {{ sig.time }}
+            </div>
+            {% endfor %}
+            {% for item in evidence.records %}
+            <div class="border-top pt-2 mt-2 text-break">
+                <strong>{{ item.title }}</strong>
+                <span class="badge bg-secondary">{{ {'pass':'通过','fail':'不通过','draft':'草稿','approved':'同意','revise':'需修改'}.get(item.result, item.result) }}</span>
+                <span class="small text-muted">{{ item.person }} · {{ item.time }}</span>
+                {% if item.content %}<div class="small">{{ item.content }}</div>{% endif %}
+                {% if item.note %}<div class="mb-1">{{ item.note }}</div>{% endif %}
+                {% if item.source_file %}
+                <a class="btn btn-sm btn-outline-secondary mt-2" target="_blank" rel="noopener"
+                   href="{{ url_for('qc.revision_file', revision_id=version.id, index=loop.index0, kind='source') }}">查看原材料</a>
+                {% endif %}
+                {% if item.file %}
+                <a class="btn btn-sm btn-outline-primary mt-2 text-break" target="_blank" rel="noopener"
+                   href="{{ url_for('qc.revision_file', revision_id=version.id, index=loop.index0, kind='report') }}">
+                    <i class="bi bi-file-earmark-text"></i> {{ item.filename or '查看历史文件' }}
+                </a>
+                {% endif %}
+            </div>
+            {% endfor %}
+        </details>
+        {% endfor %}
+    </div>
+</section>
+{% endif %}

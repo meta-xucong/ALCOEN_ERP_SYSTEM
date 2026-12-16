@@ -13,6 +13,10 @@ from sqlalchemy import or_
 from werkzeug.utils import secure_filename
 
 from app import db
+from app.services.quality_revision import (
+    detach_retired_batches, ensure_deletable, history_filter, protects_file, retain_revision,
+    reversal_quantity, stock_after_reversal, workflow_write,
+)
 from app.models import (
     QC_GUIDE_ATTACHMENT_TYPES,
     QC_MANAGER_ROLE_CODES,
@@ -139,7 +143,7 @@ class QCService:
             return
 
         current_stock = float(work_order.workpiece.stock_quantity or 0)
-        stock_after = max(0.0, current_stock - quantity)
+        stock_after = stock_after_reversal(work_order.workpiece, quantity)
         work_order.workpiece.stock_quantity = stock_after
         batch.inventory_posted_at = None
         QCService._add_workpiece_stock_history(
@@ -198,6 +202,9 @@ class QCService:
     @staticmethod
     def _reverse_inventory_if_posted(work_order: QCWorkOrder, user: User | None = None) -> None:
         """Reverse stock increases when acceptance is rolled back."""
+        required = reversal_quantity(work_order)
+        if required:
+            stock_after_reversal(work_order.workpiece, required)
         if work_order.acceptance_batches:
             for batch in list(work_order.completed_acceptance_batches):
                 QCService._reverse_acceptance_batch_inventory(batch, user)
@@ -211,7 +218,7 @@ class QCService:
             return
 
         current_stock = float(work_order.workpiece.stock_quantity or 0)
-        stock_after = max(0.0, current_stock - quantity)
+        stock_after = stock_after_reversal(work_order.workpiece, quantity)
         work_order.workpiece.stock_quantity = stock_after
         work_order.inventory_posted_at = None
         QCService._add_workpiece_stock_history(
@@ -330,7 +337,7 @@ class QCService:
     @staticmethod
     def _remove_file(work_order_id: int, relative_path: str):
         """Delete the physical uploaded work-order file when it exists."""
-        if not relative_path:
+        if not relative_path or protects_file(QCWorkOrder, work_order_id, relative_path):
             return
         filepath = os.path.join(QCService._order_upload_root(work_order_id), relative_path)
         if os.path.exists(filepath):
@@ -804,6 +811,8 @@ class QCService:
     @staticmethod
     def can_inspect_work_order(user: User, work_order: QCWorkOrder) -> bool:
         """Return whether the user can perform inspection on the work order."""
+        if work_order.status not in ['qc_completed', 'inspection_pending']:
+            return False
         if user.is_superadmin:
             return True
         if user.ai_cats_is_manager and user.has_ai_cats_permission('qc_inspection_perform'):
@@ -897,6 +906,7 @@ class QCService:
         return production_total, accepted_total
 
     @staticmethod
+    @workflow_write
     def start_acceptance_batch(order_id: int, user: User) -> QCAcceptanceBatch:
         """Explicitly start a new acceptance batch for a partially delivered work order."""
         work_order = QCWorkOrder.query.get(order_id)
@@ -978,11 +988,11 @@ class QCService:
     @staticmethod
     def can_cancel_acceptance_signature(user: User, work_order: QCWorkOrder, signer_role: str) -> bool:
         """Return whether the user can cancel one acceptance signature."""
-        if work_order.status not in ['inspection_completed', 'accepted']:
+        if work_order.status != 'inspection_completed' or work_order.inventory_posted_at:
             return False
         if work_order.acceptance_batches:
             batch = work_order.active_acceptance_batch
-            if not batch or signer_role not in batch.signatures_by_role:
+            if not batch or batch.inventory_posted_at or signer_role not in batch.signatures_by_role:
                 return False
         if user.is_superadmin:
             return True
@@ -1073,7 +1083,7 @@ class QCService:
         """Return the inspection list for the user scope."""
         statuses = ['inspection_completed', 'accepted', 'rejected'] if view == 'history' else ['qc_completed', 'inspection_pending']
         query = QCWorkOrder.query.filter(
-            QCWorkOrder.status.in_(statuses)
+            history_filter(QCWorkOrder, statuses) if view == 'history' else QCWorkOrder.status.in_(statuses)
         )
 
         if not user.is_superadmin:
@@ -1645,6 +1655,7 @@ class QCService:
         return work_order
 
     @staticmethod
+    @workflow_write
     def apply_workpiece_to_order(order_id: int, workpiece_id: int, user: User) -> QCWorkOrder:
         """Clone a workpiece-library snapshot into the work order."""
         work_order = QCWorkOrder.query.get(order_id)
@@ -1671,6 +1682,8 @@ class QCService:
             for idx, drawing in enumerate(workpiece.drawing_attachments, start=1):
                 if not drawing.file_path:
                     raise ValueError(f'请完善图纸{idx}')
+        if work_order.inspection_records:
+            retain_revision(work_order, user, '重新同步工件', '原检测项目已替换')
         QCService._apply_workpiece_snapshot(work_order, workpiece)
         QCService.add_order_history(
             work_order,
@@ -1837,6 +1850,7 @@ class QCService:
         return work_order
 
     @staticmethod
+    @workflow_write
     def delete_work_order(order_id: int, user: User) -> bool:
         """Delete a work order and its related resources."""
         work_order = QCWorkOrder.query.get(order_id)
@@ -1846,6 +1860,7 @@ class QCService:
         if not QCService.can_delete_work_order(user, work_order):
             raise ValueError('没有权限删除此订单')
 
+        ensure_deletable(work_order)
         QCService._delete_inspection_report_files(work_order)
         QCService._delete_order_section_files(work_order)
         for attachment in work_order.attachments:
@@ -1953,6 +1968,7 @@ class QCService:
         return attachment
 
     @staticmethod
+    @workflow_write
     def complete_quality_control(order_id: int, inspector_id: int, user: User) -> QCWorkOrder:
         """Complete quality control and move the work order forward."""
         work_order = QCWorkOrder.query.get(order_id)
@@ -2015,6 +2031,7 @@ class QCService:
         return work_order
 
     @staticmethod
+    @workflow_write
     def return_work_order_to_edit(order_id: int, user: User) -> QCWorkOrder:
         """Return a pending inspection to quality control so its source data can be corrected."""
         work_order = QCWorkOrder.query.get(order_id)
@@ -2029,9 +2046,9 @@ class QCService:
             f'{record.attachment.display_title if record.attachment else "检测项"}:{result_labels.get(record.result, record.result or "未填写")}'
             for record in inspection_records
         )
+        if inspection_records:
+            retain_revision(work_order, user, '退回编辑', '退回质量控制，原草稿已撤销')
         for record in inspection_records:
-            if record.report_file_path:
-                QCService._remove_file(work_order.id, record.report_file_path)
             db.session.delete(record)
 
         work_order.status = 'qc_pending'
@@ -2048,6 +2065,7 @@ class QCService:
         return work_order
 
     @staticmethod
+    @workflow_write
     def submit_inspection(order_id: int, results: list[dict], user: User, final_submit: bool = True) -> QCWorkOrder:
         """Save or submit inspection results."""
         work_order = QCWorkOrder.query.get(order_id)
@@ -2153,6 +2171,7 @@ class QCService:
                 db.session.delete(signature)
 
             if has_fail:
+                retain_revision(work_order, user, '检测不合格', '退回质量控制')
                 work_order.status = 'rejected'
                 work_order.rejected_at = datetime.now()
                 work_order.inspection_completed_at = None
@@ -2188,6 +2207,7 @@ class QCService:
         return work_order
 
     @staticmethod
+    @workflow_write
     def sign_acceptance(
         order_id: int,
         user: User,
@@ -2283,6 +2303,7 @@ class QCService:
         return {'completed': False, 'message': '验收确认已提交，等待另一方确认'}
 
     @staticmethod
+    @workflow_write
     def cancel_acceptance_signature(order_id: int, signer_role: str, user: User) -> QCWorkOrder:
         """Cancel one acceptance signature without rolling the order back to earlier modules."""
         work_order = QCWorkOrder.query.get(order_id)
@@ -2305,10 +2326,12 @@ class QCService:
             raise ValueError('该角色尚未完成验收确认')
 
         role_display = signature.signer_role_display
-        db.session.delete(signature)
-        db.session.flush()
-        if batch and not QCAcceptanceSignature.query.filter_by(acceptance_batch_id=batch.id).first():
+        retain_revision(work_order, user, '取消验收确认', f'撤销{role_display}签字')
+        # Removing the last open batch cascades to its one signature exactly once.
+        if batch and len(batch.signatures) == 1:
             db.session.delete(batch)
+        else:
+            db.session.delete(signature)
         QCService.add_order_history(
             work_order,
             '取消验收确认',
@@ -2319,6 +2342,7 @@ class QCService:
         return work_order
 
     @staticmethod
+    @workflow_write
     def rollback_acceptance(order_id: int, target: str, reason: str, user: User) -> QCWorkOrder:
         """Roll back acceptance and return the workflow."""
         work_order = QCWorkOrder.query.get(order_id)
@@ -2337,15 +2361,16 @@ class QCService:
         if not reason or not reason.strip():
             raise ValueError('请填写回退原因')
 
+        destination = '质量控制' if target == 'qc' else '质量检测'
+        retain_revision(work_order, user, f'验收回退至{destination}', reason)
         QCService._reverse_inventory_if_posted(work_order, user)
-
-        QCAcceptanceBatch.query.filter_by(work_order_id=work_order.id).delete()
+        detach_retired_batches(work_order)
         QCAcceptanceSignature.query.filter_by(work_order_id=work_order.id).delete()
+        QCAcceptanceBatch.query.filter_by(work_order_id=work_order.id).delete()
         work_order.accepted_at = None
         work_order.inventory_posted_at = None
 
         if target == 'qc':
-            QCService._delete_inspection_report_files(work_order)
             QCInspectionRecord.query.filter_by(work_order_id=work_order.id).delete()
             work_order.status = 'qc_pending'
             work_order.inspection_completed_at = None

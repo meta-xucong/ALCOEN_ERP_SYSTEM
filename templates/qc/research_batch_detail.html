@@ -193,6 +193,7 @@
     </div>
 </div>
 
+{% with record_owner=batch %}{% include 'qc/_quality_revisions.html' %}{% endwith %}
 {% if batch.histories %}
 <div class="card mt-4">
     <div class="card-header bg-light">

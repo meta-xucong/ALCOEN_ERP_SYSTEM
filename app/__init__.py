@@ -1584,19 +1584,21 @@ def create_app(config_name='default'):
             if resource is None:
                 abort(403)
 
-            # Older Chinese-named QC reports were sometimes saved without a
-            # file extension. Use their stored type only after the order's
-            # normal visibility check, without changing the existing file.
-            if ai_cats_root == 'qc' and path_parts[1] != 'workpieces' and not os.path.splitext(filename)[1]:
-                relative_path = '/'.join(path_parts[2:])
-                report = next((record for record in resource.inspection_records
-                               if record.report_file_path == relative_path), None)
-                if report:
-                    mimetype = {
-                        'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'png': 'image/png',
-                        'gif': 'image/gif', 'webp': 'image/webp', 'bmp': 'image/bmp',
-                        'pdf': 'application/pdf',
-                    }.get((report.report_file_type or '').lower())
+            # Legacy Chinese filenames may have lost their extension. Resolve the
+            # recorded type only after checking access to this exact resource.
+            if not os.path.splitext(filename)[1]:
+                field = 'feedback' if ai_cats_root == 'research' else 'report'
+                relation = 'review_records' if field == 'feedback' else 'inspection_records'
+                relative_path = '/'.join(path_parts[2 if ai_cats_root == 'qc' else 3:])
+                recorded_type = next((
+                    getattr(record, field + '_file_type') for record in getattr(resource, relation, [])
+                    if getattr(record, field + '_file_path') == relative_path
+                ), None)
+                mimetype = {
+                    'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'png': 'image/png',
+                    'gif': 'image/gif', 'webp': 'image/webp', 'bmp': 'image/bmp',
+                    'pdf': 'application/pdf',
+                }.get((recorded_type or '').lower())
         uploads_root = os.path.join(app.static_folder, 'uploads')
         return send_from_directory(uploads_root, filename, mimetype=mimetype)
     

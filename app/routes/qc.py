@@ -6,6 +6,7 @@ import re
 from io import BytesIO
 from datetime import datetime
 
+from flask import abort, send_from_directory
 from flask import Blueprint, flash, g, jsonify, redirect, render_template, request, send_file, url_for
 from sqlalchemy import or_
 
@@ -30,6 +31,8 @@ from app.models import (
     Role,
     User,
 )
+from app.models import QualityRevision
+from app.services.quality_revision import revisions_for
 from app.services.auth_service import AuthService
 from app.services.assembly_service import AssemblyService
 from app.services.ai_cats_access_service import AICatsAccessService
@@ -39,6 +42,52 @@ from app.services.user_service import UserService
 from app.utils.decorators import login_required
 
 qc_bp = Blueprint('qc', __name__, url_prefix='/qc')
+
+@qc_bp.context_processor
+def quality_history_helpers():
+    """Supply revisions only to authorized order detail pages."""
+    return {'revisions_for': revisions_for}
+
+
+@qc_bp.route('/history/<int:revision_id>/file/<int:index>/<kind>')
+@login_required
+def revision_file(revision_id: int, index: int, kind: str):
+    """Resolve a frozen file by record position within a currently visible order."""
+    version = db.session.get(QualityRevision, revision_id)
+    if not version or kind not in ('source', 'report'):
+        abort(404)
+    user = g.current_user
+    if version.work_order_id:
+        order = QCService.get_work_order(version.work_order_id, user)
+        root = QCService._order_upload_root(version.work_order_id)
+    elif version.assembly_order_id:
+        order = AssemblyService.get_order(version.assembly_order_id, user)
+        root = AssemblyService.order_upload_root(version.assembly_order_id)
+    else:
+        order = ResearchService.get_batch(version.research_batch_id, user)
+        root = ResearchService.batch_upload_root(version.research_batch_id)
+    if not order:
+        abort(403)
+    records = version.evidence['records']
+    if index >= len(records):
+        abort(404)
+    record = records[index]
+    path = record['file' if kind == 'report' else 'source_file']
+    if not path:
+        abort(404)
+    extension = (record['type'] if kind == 'report' else None) or path.rsplit('.', 1)[-1]
+    mime = {
+        'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'png': 'image/png', 'pdf': 'application/pdf',
+        'gif': 'image/gif', 'webp': 'image/webp', 'bmp': 'image/bmp',
+    }.get(extension.lower().lstrip('.'))
+    response = send_from_directory(
+        root, path, as_attachment=not mime, mimetype=mime or 'application/octet-stream',
+        download_name=record['filename'] if kind == 'report' else None,
+    )
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.cache_control.private = True
+    return response
+
 
 RESEARCH_PROJECT_CATEGORY_OPTIONS = [
     '方法开发',
@@ -760,19 +809,20 @@ def assembly_inspection_list():
 
     page = request.args.get('page', 1, type=int)
     keyword = request.args.get('keyword', '').strip()
-    pagination = AssemblyService.get_inspection_list(user=user, keyword=keyword or None, page=page)
+    view = 'history' if request.args.get('view') == 'history' else 'pending'
+    pagination = AssemblyService.get_inspection_list(user=user, keyword=keyword or None, page=page, view=view)
     return render_template(
         'qc/assembly_order_list.html',
         orders=pagination.items,
         pagination=pagination,
         keyword=keyword,
-        status='',
+        status=None, view=view, pending_label='待检测', history_label='检测历史',
         page_title='质量检测',
         page_icon='bi-search',
         detail_endpoint='qc.assembly_inspection_detail',
         new_endpoint=None,
         back_endpoint='qc.assembly_home',
-        empty_text='暂无待质量检测的装配单。',
+        empty_text='暂无装配检测历史。' if view == 'history' else '暂无待质量检测的装配单。',
         can_create_new=False,
     )
 
@@ -1237,6 +1287,11 @@ def assembly_inspection_detail(order_id: int):
         flash('操作失败，请检查后重试', 'error')
         return redirect(url_for('qc.assembly_inspection_list'))
 
+    if request.args.get('view') == 'history' and order.status not in ('inspection_completed', 'accepted', 'rejected'):
+        return render_template(
+            'qc/reopened_history.html', record_owner=order, back_endpoint='qc.assembly_inspection_list',
+        )
+
     if request.method == 'POST':
         if not AssemblyService.can_inspect_order(user, order):
             flash('没有权限提交质检结果', 'error')
@@ -1285,6 +1340,7 @@ def assembly_inspection_detail(order_id: int):
     return render_template(
         'qc/assembly_order_detail_inspector.html',
         order=order,
+        can_inspect=AssemblyService.can_inspect_order(user, order),
         inspection_records_by_attachment=AssemblyService.inspection_record_map(order),
     )
 
@@ -1720,11 +1776,13 @@ def research_review_list():
 
     page = request.args.get('page', 1, type=int)
     keyword = request.args.get('keyword', '').strip()
+    view = 'history' if request.args.get('view') == 'history' else 'pending'
     pagination = ResearchService.get_batch_list(
         user=user,
         keyword=keyword or None,
         page=page,
-        statuses=['research_submitted', 'review_completed'],
+        statuses=['review_completed', 'accepted', 'returned'] if view == 'history' else ['research_submitted'],
+        include_revisions=view == 'history',
     )
     return render_template(
         'qc/research_batch_list.html',
@@ -1733,7 +1791,8 @@ def research_review_list():
         keyword=keyword,
         page_title='指导审批',
         page_icon='bi-chat-square-text',
-        empty_text='暂无待指导审批的研究批次。',
+        view=view, pending_label='待审批', history_label='审批历史',
+        empty_text='暂无指导审批历史。' if view == 'history' else '暂无待指导审批的研究批次。',
         detail_endpoint='qc.research_review_detail',
         new_endpoint=None,
         can_create_new=False,
@@ -2136,6 +2195,11 @@ def research_review_detail(batch_id: int):
     if not batch:
         flash('研究批次不存在或没有权限查看', 'error')
         return redirect(url_for('qc.research_review_list'))
+
+    if request.args.get('view') == 'history' and batch.status not in ('review_completed', 'accepted', 'returned'):
+        return render_template(
+            'qc/reopened_history.html', record_owner=batch, back_endpoint='qc.research_review_list',
+        )
 
     if request.method == 'POST':
         if not ResearchService.can_review_batch(user, batch):
@@ -3289,6 +3353,11 @@ def quality_inspection_detail(order_id: int):
     if not work_order:
         flash('工件订单不存在或没有权限查看', 'error')
         return redirect(url_for('qc.quality_inspection_list'))
+
+    if request.args.get('view') == 'history' and work_order.status not in ('inspection_completed', 'accepted', 'rejected'):
+        return render_template(
+            'qc/reopened_history.html', record_owner=work_order, back_endpoint='qc.quality_inspection_list',
+        )
 
     if request.method == 'POST':
         if not QCService.can_inspect_work_order(user, work_order):

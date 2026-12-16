@@ -142,7 +142,22 @@
     </div>
 </div>
 
-{% if order.status in ['inspection_completed', 'accepted'] %}
+{% set legacy_receipt = order.inventory_posted_at and not acceptance_batches %}
+{% if legacy_receipt %}
+<div class="card mb-4">
+    <div class="card-header"><h5 class="mb-0">历史验收签字</h5></div>
+    <div class="card-body">
+        <p>本单已验收，旧系统没有保存分批入库数据。为避免库存错账，已停用自动回退，请先核对原始出入库凭证。</p>
+        {% for signature in order.signatures %}
+        <div class="mb-1">
+            <strong>{{ signature.signer_role_display }}</strong>
+            {{ (signature.signer.real_name or signature.signer.username) if signature.signer else '原签字人' }}
+            · {{ signature.signed_at.strftime('%Y-%m-%d %H:%M:%S') }}
+        </div>
+        {% endfor %}
+    </div>
+</div>
+{% elif order.status in ['inspection_completed', 'accepted'] %}
 <div class="card mb-4 border-success">
     <div class="card-header bg-success text-white d-flex justify-content-between align-items-center">
         <h5 class="mb-0"><i class="bi bi-pen"></i> 验收签字</h5>
@@ -236,7 +251,7 @@
 </div>
 {% endif %}
 
-{% if order.status in ['inspection_completed', 'accepted'] %}
+{% if not legacy_receipt and order.status in ['inspection_completed', 'accepted'] %}
     {% if (current_user.has_ai_cats_identity('controller', 'assembly') and order.controller_id == current_user.id and current_user.has_ai_cats_permission('qc_acceptance_rollback')) or current_user.is_superadmin or (current_user.ai_cats_is_manager and current_user.has_ai_cats_permission('qc_acceptance_rollback')) %}
     <div class="d-flex gap-2">
         <button type="button" class="btn btn-warning" data-bs-toggle="modal" data-bs-target="#rollbackModal"><i class="bi bi-arrow-counterclockwise"></i> 撤销验收并回退</button>
@@ -244,13 +259,14 @@
     {% endif %}
 {% endif %}
 
-{% if order.status in ['inspection_completed', 'accepted'] %}
+{% if not legacy_receipt and order.status in ['inspection_completed', 'accepted'] %}
 <div class="modal fade" id="rollbackModal" tabindex="-1">
     <div class="modal-dialog">
         <div class="modal-content">
             <form method="POST" action="{{ url_for('qc.assembly_acceptance_rollback', order_id=order.id) }}">
                 <div class="modal-header"><h5 class="modal-title">撤销验收并回退</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
                 <div class="modal-body">
+                {% include 'qc/_rollback_summary.html' %}
                     <div class="mb-3"><label class="form-label">回退目标 <span class="text-danger">*</span></label><select name="target" class="form-select" required><option value="">-- 请选择 --</option><option value="assembly">发起装配（重新调整资料 / 数量）</option><option value="inspection">质量检测（重新质检）</option></select></div>
                     <div class="mb-3"><label class="form-label">回退原因 <span class="text-danger">*</span></label><textarea name="reason" class="form-control" rows="3" required placeholder="请填写回退原因..."></textarea></div>
                 </div>

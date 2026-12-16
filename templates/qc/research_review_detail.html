@@ -105,7 +105,7 @@
         <span class="badge {{ status_info.badge }} fs-6">{{ status_info.text }}</span>
     </h1>
     <div class="d-flex gap-2 flex-wrap">
-        <a href="{{ url_for('qc.research_review_list') }}" class="btn btn-outline-secondary">
+        <a href="{{ url_for('qc.research_review_list', view='pending' if batch.status == 'research_submitted' else 'history') }}" class="btn btn-outline-secondary">
             <i class="bi bi-arrow-left"></i> 返回列表
         </a>
     </div>
@@ -188,7 +188,9 @@
 </div>
 {% endif %}
 
-{% if not can_review_batch and batch.status in ['research_submitted', 'review_completed'] %}
+{% if batch.status in ['review_completed', 'accepted', 'returned'] %}
+<div class="alert alert-info">审批历史 · 本轮审批已结束，资料仅供查看。</div>
+{% elif not can_review_batch and batch.status == 'research_submitted' %}
 <div class="alert alert-info">
     <i class="bi bi-info-circle"></i> 您当前可以查看本批次，但没有提交指导审批结果的权限。
 </div>
@@ -282,6 +284,7 @@
     {% endif %}
 </form>
 
+{% with record_owner=batch %}{% include 'qc/_quality_revisions.html' %}{% endwith %}
 {% if batch.histories %}
 <div class="card mt-4">
     <div class="card-header bg-light">

@@ -1,0 +1,10 @@
+{% extends 'qc/base.html' %}
+{% block title %}历史凭证 - ALCOEN AI CATS{% endblock %}
+{% block content %}
+<div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-3">
+    <h1 class="h3 mb-0">{{ record_owner.batch_no }}</h1>
+    <a class="btn btn-outline-secondary" href="{{ url_for(back_endpoint, view='history') }}">返回历史列表</a>
+</div>
+<p class="alert alert-info">本单据已重新进入流程。此处只展示历史资料，当前任务请在待办列表中处理。</p>
+{% include 'qc/_quality_revisions.html' %}
+{% endblock %}

@@ -2368,6 +2368,28 @@ class QCWorkOrder(db.Model):
         return False
 
 
+class QualityRevision(db.Model):
+    """Evidence retained when an AI CATS workflow is reopened or a signature withdrawn."""
+    __tablename__ = 'quality_revisions'
+    __table_args__ = (
+        db.CheckConstraint(
+            '(work_order_id IS NOT NULL) + (assembly_order_id IS NOT NULL) + '
+            '(research_batch_id IS NOT NULL) = 1', name='one_quality_revision_owner'
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    work_order_id: Mapped[int | None] = mapped_column(ForeignKey('qc_work_orders.id'), index=True)
+    assembly_order_id: Mapped[int | None] = mapped_column(ForeignKey('assembly_orders.id'), index=True)
+    research_batch_id: Mapped[int | None] = mapped_column(ForeignKey('research_batches.id'), index=True)
+    action: Mapped[str] = mapped_column(String(100))
+    reason: Mapped[str] = mapped_column(Text)
+    operator_id: Mapped[int] = mapped_column(Integer)
+    operator_name: Mapped[str] = mapped_column(String(150))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    evidence: Mapped[dict] = mapped_column(db.JSON)
+
+
 class QCWorkpieceStockHistory(db.Model):
     """Immutable stock movement history for one QC workpiece."""
 

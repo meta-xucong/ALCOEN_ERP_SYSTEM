@@ -72,7 +72,7 @@
                         <td class="text-center">{{ order.controller.real_name or order.controller.username }}</td>
                         <td class="text-end">{{ order.qc_completed_at.strftime('%Y-%m-%d %H:%M') if order.qc_completed_at else '-' }}</td>
                         <td class="text-center">
-                            <a href="{{ url_for('qc.quality_inspection_detail', order_id=order.id) }}" class="btn btn-sm btn-outline-primary">
+                            <a href="{{ url_for('qc.quality_inspection_detail', order_id=order.id, view='history' if view|default('') == 'history' else none) }}" class="btn btn-sm btn-outline-primary">
                                 <i class="bi bi-eye"></i> {{ '查看检测文件' if view == 'history' else '查看/检测' }}
                             </a>
                         </td>

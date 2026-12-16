@@ -1,0 +1,8 @@
+{% if view is defined %}
+<nav class="nav nav-pills gap-1 mb-3" aria-label="处理进度">
+    {% for value, label in [('pending', pending_label), ('history', history_label)] %}
+    <a class="nav-link{% if view == value %} active{% endif %}" {% if view == value %}aria-current="page"{% endif %}
+       href="{{ url_for(request.endpoint, view=value, keyword=keyword) }}">{{ label }}</a>
+    {% endfor %}
+</nav>
+{% endif %}

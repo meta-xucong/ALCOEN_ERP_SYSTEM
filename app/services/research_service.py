@@ -13,6 +13,7 @@ from sqlalchemy import or_
 from werkzeug.utils import secure_filename
 
 from app import db
+from app.services.quality_revision import ensure_deletable, history_filter, protects_file, retain_revision, workflow_write
 from app.models import (
     QC_MANAGER_ROLE_CODES,
     RESEARCH_ATTACHMENT_TITLE_PREFIX,
@@ -173,6 +174,9 @@ class ResearchService:
         """Save an uploaded file and return its relative path below the upload root."""
         os.makedirs(os.path.join(upload_root, subfolder), exist_ok=True)
         safe_name = secure_filename(file.filename)
+        extension = ResearchService._get_file_extension(file.filename)
+        if extension and not safe_name.lower().endswith('.' + extension):
+            safe_name = f'file.{extension}'
         filename = f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{secrets.token_hex(4)}_{safe_name}"
         target_path = os.path.join(upload_root, subfolder, filename)
         file.save(target_path)
@@ -221,7 +225,7 @@ class ResearchService:
     @staticmethod
     def _remove_batch_file(batch_id: int, relative_path: str) -> None:
         """Delete one stored research-batch file when it exists."""
-        if not relative_path:
+        if not relative_path or protects_file(ResearchBatch, batch_id, relative_path):
             return
         filepath = os.path.join(ResearchService.batch_upload_root(batch_id), relative_path)
         if os.path.exists(filepath):
@@ -355,10 +359,10 @@ class ResearchService:
     @staticmethod
     def can_edit_batch(user: User, batch: ResearchBatch) -> bool:
         """Return whether the user can edit one research batch."""
-        if user.is_superadmin:
-            return True
         if batch.status not in ['draft', 'research_pending', 'returned']:
             return False
+        if user.is_superadmin:
+            return True
         if user.ai_cats_is_manager:
             return user.has_ai_cats_permission('qc_work_order_edit')
         return (
@@ -396,10 +400,10 @@ class ResearchService:
     @staticmethod
     def can_review_batch(user: User, batch: ResearchBatch) -> bool:
         """Return whether the user can submit review results for a batch."""
+        if batch.status != 'research_submitted':
+            return False
         if user.is_superadmin:
             return True
-        if batch.status not in ['research_submitted', 'review_completed']:
-            return False
         if user.ai_cats_is_manager:
             return user.has_ai_cats_permission('qc_inspection_perform')
         return (
@@ -524,11 +528,14 @@ class ResearchService:
         page: int = 1,
         statuses: list[str] | tuple[str, ...] | None = None,
         per_page: int | None = None,
+        include_revisions: bool = False,
     ):
         """Paginate research batches for the requested workflow stage."""
         query = ResearchService._batch_query_for_user(user)
         if statuses:
-            query = query.filter(ResearchBatch.status.in_(list(statuses)))
+            query = query.filter(
+                history_filter(ResearchBatch, statuses) if include_revisions else ResearchBatch.status.in_(list(statuses))
+            )
         if keyword:
             like_keyword = f'%{keyword.strip()}%'
             query = query.filter(
@@ -834,6 +841,7 @@ class ResearchService:
         batch.return_reason = None
 
     @staticmethod
+    @workflow_write
     def apply_project_to_batch(batch_id: int, project_id: int, user: User) -> ResearchBatch:
         """Clone project attachments into one batch snapshot."""
         batch = ResearchBatch.query.get(batch_id)
@@ -845,6 +853,8 @@ class ResearchService:
         if not ResearchService.can_access_project_library(user):
             raise ValueError('没有权限读取研究项目模板')
 
+        if batch.review_records:
+            retain_revision(batch, user, '重新同步项目', '原审批资料已替换')
         ResearchService._reset_batch_snapshot(batch)
         batch.project_id = project.id
         batch.project_name_snapshot = project.project_name
@@ -901,6 +911,7 @@ class ResearchService:
         return batch
 
     @staticmethod
+    @workflow_write
     def submit_batch_for_review(batch_id: int, reviewer_id: int, user: User) -> ResearchBatch:
         """Submit one research batch into the review stage."""
         batch = ResearchBatch.query.get(batch_id)
@@ -943,6 +954,7 @@ class ResearchService:
         return {record.attachment_id: record for record in batch.review_records}
 
     @staticmethod
+    @workflow_write
     def submit_review(batch_id: int, results: list[dict], user: User, final_submit: bool = True) -> ResearchBatch:
         """Save or submit guidance review results."""
         batch = ResearchBatch.query.get(batch_id)
@@ -1036,6 +1048,7 @@ class ResearchService:
                     record.suggestion or record.attachment.display_title
                     for record in revise_records
                 )
+                retain_revision(batch, user, '指导审批退回', batch.return_reason)
                 ResearchService.add_batch_history(
                     batch,
                     '提交指导审批',
@@ -1065,6 +1078,7 @@ class ResearchService:
         return batch
 
     @staticmethod
+    @workflow_write
     def sign_acceptance(batch_id: int, user: User, signer_role: Optional[str] = None) -> dict:
         """Sign research acceptance for the current participant."""
         batch = ResearchBatch.query.get(batch_id)
@@ -1118,6 +1132,7 @@ class ResearchService:
         return {'completed': False, 'message': '共同验收确认已提交，等待另一方确认'}
 
     @staticmethod
+    @workflow_write
     def cancel_acceptance_signature(batch_id: int, signer_role: str, user: User) -> ResearchBatch:
         """Cancel one acceptance signature without rolling the batch back."""
         batch = ResearchBatch.query.get(batch_id)
@@ -1135,6 +1150,7 @@ class ResearchService:
         if not signature:
             raise ValueError('该角色尚未完成共同验收确认')
 
+        retain_revision(batch, user, '取消共同验收确认', f'撤销{signature.signer_role_display}签字')
         if batch.status == 'accepted':
             batch.status = 'review_completed'
             batch.accepted_at = None
@@ -1150,6 +1166,7 @@ class ResearchService:
         return batch
 
     @staticmethod
+    @workflow_write
     def rollback_batch(batch_id: int, target: str, reason: str, user: User) -> ResearchBatch:
         """Roll a research batch back to launch or review."""
         batch = ResearchBatch.query.get(batch_id)
@@ -1157,11 +1174,15 @@ class ResearchService:
             raise ValueError('研究批次不存在')
         if not ResearchService.can_rollback_batch(user, batch):
             raise ValueError('没有权限执行回退操作')
+        if batch.status not in ['review_completed', 'accepted']:
+            raise ValueError('当前研究批次状态不允许回退')
         if target not in ['research', 'review']:
             raise ValueError('无效的回退目标')
         if not reason or not reason.strip():
             raise ValueError('请填写回退原因')
 
+        destination = '研究发起' if target == 'research' else '指导审批'
+        retain_revision(batch, user, f'共同验收回退至{destination}', reason)
         ResearchAcceptanceSignature.query.filter_by(batch_id=batch.id).delete()
         batch.accepted_at = None
         batch.review_completed_at = None
@@ -1196,6 +1217,7 @@ class ResearchService:
         return True
 
     @staticmethod
+    @workflow_write
     def delete_batch(batch_id: int, user: User) -> bool:
         """Delete one research batch and its stored files."""
         batch = ResearchBatch.query.get(batch_id)
@@ -1204,6 +1226,7 @@ class ResearchService:
         if not ResearchService.can_edit_batch(user, batch):
             raise ValueError('没有权限删除该研究批次')
 
+        ensure_deletable(batch)
         ResearchService._delete_batch_section_files(batch)
         for attachment in batch.attachments:
             if attachment.file_path:
