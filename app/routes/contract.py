@@ -923,9 +923,7 @@ def edit_contract(id):
                     and trans.id in existing_transaction_ids
                     and trans.id not in submitted_transaction_ids
                 ):
-                    # [v1.3] 先删除关联的对账单明细，避免外键约束错误
-                    for item in trans.statement_items:
-                        db.session.delete(item)
+                    # Only the source link is removed. Archived statement lines stay intact.
                     db.session.delete(trans)
             
             # 处理回款记录 - 包括更新、新增和删除 [v1.3]
@@ -1238,8 +1236,6 @@ def logistics_edit_contract(id):
                     and trans.id in existing_transaction_ids
                     and trans.id not in submitted_transaction_ids
                 ):
-                    for item in trans.statement_items:
-                        db.session.delete(item)
                     db.session.delete(trans)
             
             contract.append_remark(f"物流经理 [{g.current_user.real_name or g.current_user.username}] 更新了发货记录")

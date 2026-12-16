@@ -51,7 +51,7 @@
                         <th>客户名称</th>
                         <th>时间范围</th>
                         <th class="text-center">记录数</th>
-                        <th class="text-end">总金额</th>
+                        <th class="text-end">本期发货金额（含税）</th>
                         <th>发起人</th>
                         <th>生成时间</th>
                         <th class="text-center">操作</th>
@@ -65,7 +65,7 @@
                         </td>
                         <td>{{ stmt.company_name }}</td>
                         <td>
-                            {{ stmt.filter_start_date|format_date }} ~ {{ stmt.filter_end_date|format_date }}
+                            {{ stmt.period_label }}
                         </td>
                         <td class="text-center">{{ stmt.record_count }}</td>
                         <td class="text-end fw-bold">{{ stmt.statement_total|format_money }}</td>

@@ -1,20 +1,17 @@
 from datetime import datetime
 import json
 from app import db
+from sqlalchemy.orm import joinedload
+
 from app.models import Transaction, Statement, StatementItem, Company, Contract
+from app.services.statement_snapshot import (
+    StatementLine, make_snapshot, read_snapshot,
+)
 
 
 class StatementService:
     """对账单服务类"""
 
-    @staticmethod
-    def _to_float2(value, default: float = 0.0) -> float:
-        """Convert value to float with 2-decimal precision."""
-        try:
-            return round(float(value), 2)
-        except (TypeError, ValueError):
-            return default
-    
     @staticmethod
     def generate_statement_no() -> str:
         """生成对账单编号
@@ -172,14 +169,21 @@ class StatementService:
             if type_filters:
                 query = query.filter(or_(*type_filters))
 
-        # 8. 对账单明细始终按发货日期展示
-        transactions = query.order_by(Transaction.delivery_date).all()
-        
+        # Read the selected transactions and their contract metadata in one query.
+        connection = db.session.connection()
+        acquired_lock = (connection.dialect.name == 'sqlite'
+                         and not connection.connection.driver_connection.in_transaction)
+        if acquired_lock:
+            connection.exec_driver_sql('BEGIN IMMEDIATE')
+        transactions = (query.options(joinedload(Transaction.contract)).populate_existing()
+                        .order_by(Transaction.delivery_date, Transaction.id).all())
         if not transactions:
+            if acquired_lock:
+                db.session.rollback()
             return None
-        
-        # 9. 计算总金额
-        total_amount = sum(t.total_price_with_tax for t in transactions)
+
+        rows = [StatementLine.capture(tx) for tx in transactions]
+        total_amount = sum(row.amount_cents for row in rows) / 100
         
         # 10. 构建显示用的公司名（多个公司时显示"多家公司"）
         unique_companies = set(t.company_name for t in transactions)
@@ -230,26 +234,23 @@ class StatementService:
             )
         )
         
-        db.session.add(statement)
-        db.session.flush()  # 获取statement.id
-        
-        # 13. 创建明细关联（重新编号）
-        for i, trans in enumerate(transactions, 1):
-            item = StatementItem(
-                statement_id=statement.id,
-                transaction_id=trans.id,
-                display_seq=i
-            )
-            db.session.add(item)
-        
-        db.session.commit()
-        
+        statement.snapshot = make_snapshot(statement, rows, 'issued')
+        statement.items = [
+            StatementItem(transaction_id=tx.id, display_seq=i)
+            for i, tx in enumerate(transactions, 1)
+        ]
+        try:
+            db.session.add(statement)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
+
         return {
             'statement': statement,
-            'transactions': transactions,
+            'transactions': rows,
             'display_items': [
-                {'seq': i+1, 'transaction': t}
-                for i, t in enumerate(transactions)
+                {'seq': i, 'transaction': row} for i, row in enumerate(rows, 1)
             ]
         }
     
@@ -268,29 +269,7 @@ class StatementService:
         if not statement:
             return None
         
-        # 获取关联的交易记录
-        items = StatementItem.query.filter_by(statement_id=statement.id)\
-            .order_by(StatementItem.display_seq).all()
-        
-        transactions = []
-        for item in items:
-            trans = item.transaction
-            trans.display_seq = item.display_seq
-            transactions.append(trans)
-
-        # 对账单详情总金额：按对应合同的实收金额（合同总价）汇总
-        contract_ids = {tx.contract_id for tx in transactions if tx.contract_id}
-        statement_total_receivable = StatementService._to_float2(statement.statement_total, 0.0)
-        if contract_ids:
-            contracts = Contract.query.filter(Contract.id.in_(contract_ids)).all()
-            statement_total_receivable = StatementService._to_float2(
-                sum(
-                    (c.actual_received_value if c.actual_received_value is not None else c.total_value or 0.0)
-                    for c in contracts
-                ),
-                statement_total_receivable
-            )
-        
+        transactions = read_snapshot(statement)
         # [LOGIC-8] 解析筛选条件
         filter_conditions = {}
         if statement.filter_products:
@@ -310,7 +289,6 @@ class StatementService:
             'transactions': transactions,
             'filter_products': filter_conditions.get('product_names'),
             'filter_conditions': filter_conditions,  # [LOGIC-8] 新增
-            'statement_total_receivable': statement_total_receivable
         }
     
     @staticmethod
@@ -338,10 +316,7 @@ class StatementService:
             if not statement:
                 return False
             
-            # 先删除关联的明细记录
-            StatementItem.query.filter_by(statement_id=statement.id).delete()
-            
-            # 删除对账单
+            # Delete the snapshot and optional source links with their statement.
             db.session.delete(statement)
             db.session.commit()
             return True

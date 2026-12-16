@@ -805,9 +805,33 @@ class Statement(db.Model):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 
     items: Mapped[list['StatementItem']] = relationship(back_populates='statement', cascade='all, delete-orphan')
+    snapshot: Mapped['StatementSnapshot'] = relationship(
+        cascade='all, delete-orphan', uselist=False, single_parent=True
+    )
+
+    @property
+    def period_label(self) -> str:
+        """Show the same selected period on every copy, even for one-sided filters."""
+        if self.filter_start_date and self.filter_end_date:
+            return f'{self.filter_start_date} 至 {self.filter_end_date}'
+        if self.filter_start_date:
+            return f'自 {self.filter_start_date} 起'
+        if self.filter_end_date:
+            return f'截至 {self.filter_end_date}'
+        return '不限'
 
     def __repr__(self):
         return f'<Statement {self.statement_no}>'
+
+
+class StatementSnapshot(db.Model):
+    """Frozen statement lines, independent of the live transaction and contract tables."""
+    __tablename__ = 'statement_snapshots'
+
+    statement_id: Mapped[int] = mapped_column(ForeignKey('statements.id'), primary_key=True)
+    rows_json: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str] = mapped_column(String(255), nullable=False)
+    captured_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 
 
 class StatementItem(db.Model):
@@ -827,7 +851,8 @@ class StatementItem(db.Model):
 
 
 # 添加反向关系到 Transaction
-Transaction.statement_items = relationship('StatementItem', back_populates='transaction')
+# The old links are navigation references only. Issued statements keep their own lines.
+Transaction.statement_items = relationship('StatementItem', back_populates='transaction', cascade='all, delete')
 
 
 # ============ 事件监听 ============

@@ -4,10 +4,10 @@ from openpyxl.utils import get_column_letter
 from openpyxl.drawing.image import Image as XLImage
 from openpyxl.worksheet.properties import PageSetupProperties
 from datetime import datetime
-from itertools import groupby
 import json
 import os
 from PIL import Image as PILImage
+from app.services.statement_snapshot import cents, check_lines, statement_groups
 
 
 def export_statement_to_excel(statement, transactions, output_path):
@@ -15,9 +15,11 @@ def export_statement_to_excel(statement, transactions, output_path):
     
     Args:
         statement: Statement 对象
-        transactions: Transaction 列表
+        transactions: 已归档的发货明细，按生成时的顺序排列
         output_path: 输出文件路径
     """
+    check_lines(statement, transactions)
+    groups = statement_groups(transactions)
     wb = Workbook()
     ws = wb.active
     ws.title = "对账单"
@@ -115,46 +117,19 @@ def export_statement_to_excel(statement, transactions, output_path):
         ws[f'A{current_row}'].alignment = left_align
         current_row += 1
     
-    if statement.filter_start_date and statement.filter_end_date:
-        date_filter_label = (
-            '合同创建日期'
-            if filter_conditions.get('date_filter_mode') == 'contract_created_at'
-            else '发货日期'
-        )
-        ws[f'A{current_row}'] = (
-            f'时间范围（{date_filter_label}）：'
-            f'{statement.filter_start_date} 至 {statement.filter_end_date}'
-        )
-    else:
-        ws[f'A{current_row}'] = '时间范围：不限'
+    ws[f'A{current_row}'] = f'时间范围（{statement_date_label}）：{statement.period_label}'
     current_row += 1
     
     ws[f'A{current_row}'] = f'生成时间：{statement.created_at.strftime("%Y-%m-%d %H:%M")}'
     current_row += 2
     
-    # [v1.3] 按合同分组显示
-    # 先按合同分组
-    grouped = {}
-    for trans in transactions:
-        contract_no = trans.contract.contract_no if trans.contract else '无合同关联'
-        if contract_no not in grouped:
-            grouped[contract_no] = {
-                'transactions': [],
-                'contract': trans.contract
-            }
-        grouped[contract_no]['transactions'].append(trans)
-    
     global_index = 0
-    grand_total = 0
-    
-    for contract_no, group_data in grouped.items():
-        contract = group_data['contract']
-        contract_trans = group_data['transactions']
-        
-        # 合同标题行
+    for group in groups:
+        contract_no = group['contract_no']
+        company_name = group['company_name']
+        dept_info = (f" [{group['department'] or '无部门'} - {group['manager'] or '无负责人'}]"
+                     if group['linked'] else "")
         ws.merge_cells(f'A{current_row}:I{current_row}')
-        company_name = contract.company_name if contract else '未知客户'
-        dept_info = f" [{contract.department or '无部门'} - {contract.manager or '无负责人'}]" if contract else ""
         ws[f'A{current_row}'] = f'合同编号：{contract_no} | {company_name}{dept_info}'
         ws[f'A{current_row}'].font = contract_header_font
         ws[f'A{current_row}'].fill = contract_fill
@@ -173,26 +148,13 @@ def export_statement_to_excel(statement, transactions, output_path):
             cell.fill = header_fill
         current_row += 1
         
-        # 合同小计
-        contract_total = 0
-        
-        # 数据行
-        for trans in contract_trans:
+        for trans in group['rows']:
             global_index += 1
-            contract_total += trans.total_price_with_tax
-            
             # 序号
             ws.cell(row=current_row, column=1, value=global_index).border = thin_border
             ws.cell(row=current_row, column=1).alignment = center_align
             
-            # The detail date must match the active generator filter mode.
-            detail_date = (
-                trans.contract.created_at
-                if use_contract_created_at and trans.contract
-                else trans.delivery_date
-            )
-            if hasattr(detail_date, 'strftime'):
-                detail_date = detail_date.strftime('%Y-%m-%d')
+            detail_date = trans.display_date(use_contract_created_at)
             ws.cell(row=current_row, column=2, value=detail_date).border = thin_border
             ws.cell(row=current_row, column=2).alignment = center_align
             
@@ -233,7 +195,8 @@ def export_statement_to_excel(statement, transactions, output_path):
         
         # 合同小计行
         ws.merge_cells(f'A{current_row}:H{current_row}')
-        ws[f'A{current_row}'] = f'{contract_no} 小计：'
+        label = contract_no if group['linked'] else company_name
+        ws[f'A{current_row}'] = f'{label} 小计：'
         ws[f'A{current_row}'].alignment = right_align
         ws[f'A{current_row}'].font = bold_font
         ws[f'A{current_row}'].fill = subtotal_fill
@@ -242,14 +205,13 @@ def export_statement_to_excel(statement, transactions, output_path):
             ws.cell(row=current_row, column=col).fill = subtotal_fill
         
         subtotal_cell = ws[f'I{current_row}']
-        subtotal_cell.value = contract_total
+        subtotal_cell.value = group['subtotal']
         subtotal_cell.font = bold_font
         subtotal_cell.number_format = '#,##0.00'
         subtotal_cell.border = thin_border
         subtotal_cell.fill = subtotal_fill
         subtotal_cell.alignment = right_align
         
-        grand_total += contract_total
         current_row += 1
         
         # 空行分隔
@@ -266,7 +228,7 @@ def export_statement_to_excel(statement, transactions, output_path):
         ws.cell(row=current_row, column=col).fill = total_fill
     
     total_cell = ws[f'I{current_row}']
-    total_cell.value = grand_total
+    total_cell.value = cents(statement.statement_total) / 100
     total_cell.font = Font(bold=True, size=12, color="FFFFFF")
     total_cell.number_format = '#,##0.00'
     total_cell.border = thin_border

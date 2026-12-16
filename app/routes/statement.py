@@ -3,11 +3,19 @@ from app.forms import StatementGeneratorForm
 from app.services.statement_service import StatementService
 from app.services.contract_service import ContractService
 from app.utils.excel_export import export_statement_to_excel
+from app.services.statement_snapshot import SnapshotError, statement_groups
 from app.utils.decorators import login_required, permission_required
 import os
 from datetime import datetime
 
 statement_bp = Blueprint('statement', __name__)
+
+
+@statement_bp.errorhandler(SnapshotError)
+def statement_unavailable(error):
+    """Never export a statement whose archived rows do not reconcile."""
+    flash(str(error), 'error')
+    return redirect(url_for('statement.list_statements'))
 
 
 def _statement_departments_for_user(user):
@@ -182,18 +190,11 @@ def view_statement(statement_no):
         flash('您无权查看此对账单！', 'error')
         return redirect(url_for('statement.list_statements'))
     
-    # 物流经理已通过权限控制无法访问
-    # 总经理和超级管理员可以查看所有
-    
-    companies = StatementService.get_company_list()
-    
     return render_template('statement/result.html',
-                         statement=result['statement'],
-                         transactions=result['transactions'],
-                         statement_total_display=result.get('statement_total_receivable', result['statement'].statement_total),
-                         filter_products=result['filter_products'],
-                         filter_conditions=result.get('filter_conditions', {}),
-                         companies=companies)
+                           statement=statement,
+                           groups=statement_groups(result['transactions']),
+                           filter_products=result['filter_products'],
+                           filter_conditions=result['filter_conditions'])
 
 
 @statement_bp.route('/<statement_no>/export')
