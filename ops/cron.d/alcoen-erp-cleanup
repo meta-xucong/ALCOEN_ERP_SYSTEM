@@ -1,0 +1,2 @@
+# Asia/Shanghai, first day of each month
+0 3 1 * * root /usr/bin/ionice -c 3 /usr/bin/nice -n 15 /usr/bin/python3 -I -B /opt/alcoen-erp/scripts/erp_monthly_cleanup.py --apply 2>&1 | /usr/bin/logger -t alcoen-erp-cleanup
