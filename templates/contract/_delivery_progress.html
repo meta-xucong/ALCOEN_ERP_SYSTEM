@@ -60,6 +60,12 @@ function renderDeliveryProgress() {
         values.forEach((value, i) => {
             const cell = tr.insertCell();
             cell.textContent = value;
+            if (i === 3 && plan.remark) {
+                const note = document.createElement('div');
+                note.className = 'small fw-semibold text-primary text-break text-wrap';
+                note.textContent = '计划备注 · ' + plan.remark;
+                cell.appendChild(note);
+            }
             if (i === 4 || i === 5) cell.className = 'text-end text-nowrap';
         });
         tr.lastElementChild.className = left < 0 || plan.quantity <= 0 ? 'text-danger fw-semibold'

@@ -2,6 +2,18 @@
 
 {% block title %}编辑发货记录 - {{ contract.contract_no }} - ALCOEN ERP{% endblock %}
 
+{% block extra_css %}
+<style>
+    #logisticsForm .form-select {
+        padding-right: 2.25rem;
+        background-image: var(--bs-form-select-bg-img);
+        background-position: right .75rem center;
+        background-size: 16px 12px;
+        background-repeat: no-repeat;
+    }
+</style>
+{% endblock %}
+
 {% block content %}
 <div class="row">
     <div class="col-12">
@@ -189,27 +201,27 @@
             </div>
         </div>
         <div class="transaction-content">
-            <div class="row align-items-end">
-                <div class="col-md-3">
+            <div class="row g-3 align-items-end">
+                <div class="col-12 col-xl-5">
                     <label class="form-label">选择产品 *</label>
-                    <select class="form-select" name="transaction_{index}_contract_product_id" required onchange="onTransactionProductSelect(this)">
+                    <select class="form-select text-truncate" aria-label="选择产品计划行" name="transaction_{index}_contract_product_id" required onchange="onTransactionProductSelect(this)">
                         <option value="">-- 选择产品 --</option>
                     </select>
                 </div>
-                <div class="col-md-3">
+                <div class="col-6 col-md-4 col-xl-3">
                     <label class="form-label">产品名称</label>
                     <input type="text" class="form-control trans-product-name" readonly>
                 </div>
-                <div class="col-md-2">
+                <div class="col-6 col-md-4 col-xl-2">
                     <label class="form-label">型号</label>
                     <input type="text" class="form-control trans-product-model" readonly>
                 </div>
-                <div class="col-md-1">
+                <div class="col-6 col-md-2 col-xl-1">
                     <label class="form-label">数量 *</label>
                     <input type="number" class="form-control trans-qty" name="transaction_{index}_quantity" 
                            step="0.01" min="0.01" inputmode="decimal" required>
                 </div>
-                <div class="col-md-1">
+                <div class="col-6 col-md-2 col-xl-1">
                     <label class="form-label">单位</label>
                     <input type="text" class="form-control trans-unit" name="transaction_{index}_unit" readonly>
                 </div>
@@ -230,7 +242,7 @@
                            value="{{ current_user.real_name or current_user.username }}" required>
                 </div>
                 <div class="col-md-4">
-                    <label class="form-label">备注</label>
+                    <label class="form-label">发货备注</label>
                     <input type="text" class="form-control" name="transaction_{index}_remark" maxlength="100">
                 </div>
             </div>
@@ -266,12 +278,20 @@ const contractProducts = [
         code: {{ (cp.product_code or '')|tojson }},
         name: {{ (cp.product_name or '')|tojson }},
         model: {{ (cp.product_model or '')|tojson }},
+        remark: {{ (cp.remark or '')|trim|tojson }},
         quantity: {{ (cp.quantity or 0)|tojson }},
         unit: {{ (cp.unit or '')|tojson }},
         price: {{ (cp.price or 0)|tojson }}
     }{% if not loop.last %},{% endif %}
     {% endfor %}
 ];
+
+const productLabels = contractProducts.map((p, index) => {
+    // 先展示区分计划行的规格，窄屏也能直接看到备注。
+    const differentModels = contractProducts.some(other => other.code === p.code && other.model !== p.model);
+    const detail = p.remark || (differentModels ? p.model : '');
+    return [`产品 #${index + 1}`, detail, p.code].filter(Boolean).join(' · ');
+});
 
 // 发货记录管理
 let transactionCount = 0;
@@ -305,10 +325,10 @@ function addTransactionRow() {
     
     // 填充产品选择下拉框
     const productSelect = document.querySelector(`[name="transaction_${transactionCount}_contract_product_id"]`);
-    contractProducts.forEach(p => {
+    contractProducts.forEach((p, index) => {
         const option = document.createElement('option');
         option.value = p.code;
-        option.textContent = `产品 #${contractProducts.indexOf(p) + 1} - ${p.code}`;
+        option.textContent = productLabels[index];
         option.dataset.productId = p.id;
         option.dataset.name = p.name;
         option.dataset.model = p.model;
@@ -391,7 +411,14 @@ function onTransactionProductSelect(select) {
     const row = select.closest('.transaction-row');
     const refInput = row.querySelector('.trans-product-ref');
     refInput.value = option?.dataset.productId ? 'cp:' + option.dataset.productId : '';
-    if (!refInput.value) return;
+    select.title = refInput.value ? option.textContent : '';
+    if (!refInput.value) {
+        row.querySelector('.trans-product-name').value = '';
+        row.querySelector('.trans-product-model').value = '';
+        row.querySelector('.trans-unit').value = '';
+        row.querySelector('.trans-price').value = 0;
+        return;
+    }
     row.querySelector('.trans-product-name').value = option.dataset.name || '-';
     row.querySelector('.trans-product-model').value = option.dataset.model || '-';
     row.querySelector('.trans-unit').value = option.dataset.unit || '个';

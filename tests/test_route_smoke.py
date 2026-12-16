@@ -127,18 +127,19 @@ def test_logistics_edit_page_contains_autofill_helpers(app, client, login):
         db.session.add(contract)
         db.session.flush()
 
-        contract_product = ContractProduct(
-            contract_id=contract.id,
-            product_code="P-001",
-            product_name="Autofill Product",
-            product_model="M-01",
-            product_type="Type-A",
-            quantity=12,
-            unit="pcs",
-            price=100,
-            total=1200,
-        )
-        db.session.add(contract_product)
+        for remark in ("0.5um筛板", "2um筛板"):
+            db.session.add(ContractProduct(
+                contract_id=contract.id,
+                product_code="P-001",
+                product_name="Autofill Product",
+                product_model="M-01",
+                product_type="Type-A",
+                quantity=6,
+                unit="pcs",
+                price=100,
+                total=600,
+                remark=remark,
+            ))
         db.session.commit()
 
         logistics_user_id = logistics_user.id
@@ -151,3 +152,8 @@ def test_logistics_edit_page_contains_autofill_helpers(app, client, login):
     html = resp.get_data(as_text=True)
     assert "function fillAllTransactions" in html
     assert 'onclick="fillAllTransactions()"' in html
+    # Same-code plans must each supply their own note before any delivery exists.
+    plans = html.split("const contractProducts = [", 1)[1].split("];", 1)[0]
+    for note in ("0.5um筛板", "2um筛板"):
+        assert f"remark: {json.dumps(note)}" in plans
+    assert "option.textContent = productLabels[index]" in html
