@@ -126,7 +126,8 @@ def create_download(backup_dir, data_dir, uploads_dir, exports_dir):
         fd, archive = tempfile.mkstemp(prefix=TEMP_PREFIX, suffix='.tmp', dir=backup_dir)
         paths.append(archive)
         with os.fdopen(fd, 'w+b') as raw:
-            with zipfile.ZipFile(GuardedWriter(raw, backup_dir), 'w', zipfile.ZIP_DEFLATED, allowZip64=True) as z:
+            with zipfile.ZipFile(GuardedWriter(raw, backup_dir), 'w', zipfile.ZIP_DEFLATED,
+                                 compresslevel=1, allowZip64=True) as z:
                 for path, name in files:
                     if name in {'data/erp.db', 'data/erp.db-wal', 'data/erp.db-shm', 'data/erp.db-journal'}:
                         continue
