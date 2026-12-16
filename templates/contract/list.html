@@ -95,6 +95,10 @@
                             <input class="form-check-input" type="checkbox" name="payment_status" value="pending" id="payment-pending" {% if 'pending' in payment_statuses %}checked{% endif %}>
                             <label class="form-check-label" for="payment-pending">未回款</label>
                         </div>
+                        <div class="form-check">
+                            <input class="form-check-input" type="checkbox" name="payment_status" value="not_required" id="payment-not-required" {% if 'not_required' in payment_statuses %}checked{% endif %}>
+                            <label class="form-check-label" for="payment-not-required">不需要回款</label>
+                        </div>
                     </div>
                 </div>
             </div>

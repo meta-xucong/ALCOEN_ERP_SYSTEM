@@ -725,8 +725,24 @@ class ContractService:
         if delivery_statuses:
             query = query.filter(Contract.delivery_status.in_(delivery_statuses))
 
+        if payment_statuses or invoice_statuses:
+            no_payment_or_invoice_required = db.session.query(PaymentRecord.id).filter(
+                PaymentRecord.contract_id == Contract.id,
+                PaymentRecord.payment_amount == 0,
+                PaymentRecord.invoice_amount == 0,
+            ).exists()
+
         if payment_statuses:
-            query = query.filter(Contract.payment_status.in_(payment_statuses))
+            from sqlalchemy import or_
+            payment_filters = []
+            if 'not_required' in payment_statuses:
+                payment_filters.append(no_payment_or_invoice_required)
+            ordinary_statuses = [value for value in payment_statuses if value != 'not_required']
+            if ordinary_statuses:
+                payment_filters.append(
+                    ~no_payment_or_invoice_required & Contract.payment_status.in_(ordinary_statuses)
+                )
+            query = query.filter(or_(*payment_filters))
         
         # [问题4] 按归属人筛选（兼容旧版）
         if owner:
@@ -760,11 +776,6 @@ class ContractService:
         if invoice_statuses:
             from sqlalchemy import case, func, or_
 
-            no_invoice_required = db.session.query(PaymentRecord.id).filter(
-                PaymentRecord.contract_id == Contract.id,
-                PaymentRecord.payment_amount == 0,
-                PaymentRecord.invoice_amount == 0,
-            ).exists()
             payment_invoice_amount = db.session.query(
                 func.coalesce(func.sum(PaymentRecord.invoice_amount), 0)
             ).filter(
@@ -812,13 +823,13 @@ class ContractService:
             partially_invoiced_expr = has_invoice_expr & ~fully_invoiced_expr
             invoice_filters = []
             if 'not_required' in invoice_statuses:
-                invoice_filters.append(no_invoice_required)
+                invoice_filters.append(no_payment_or_invoice_required)
             if 'invoiced' in invoice_statuses:
-                invoice_filters.append(~no_invoice_required & fully_invoiced_expr)
+                invoice_filters.append(~no_payment_or_invoice_required & fully_invoiced_expr)
             if 'partial' in invoice_statuses:
-                invoice_filters.append(~no_invoice_required & partially_invoiced_expr)
+                invoice_filters.append(~no_payment_or_invoice_required & partially_invoiced_expr)
             if 'not_invoiced' in invoice_statuses:
-                invoice_filters.append(~no_invoice_required & ~has_invoice_expr)
+                invoice_filters.append(~no_payment_or_invoice_required & ~has_invoice_expr)
             if invoice_filters:
                 query = query.filter(or_(*invoice_filters))
         
