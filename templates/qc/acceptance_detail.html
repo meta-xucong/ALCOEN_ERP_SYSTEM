@@ -191,8 +191,8 @@
                         </td>
                         <td>
                             {% if record and record.report_file_path %}
-                            <a href="{{ record.report_url }}" target="_blank" class="d-inline-block text-truncate truncate-name" title="{{ record.report_filename }}">
-                                {{ record.report_filename }}
+                            <a href="{{ record.report_url }}" target="_blank" rel="noopener" class="btn btn-outline-success btn-sm text-truncate truncate-name" title="{{ record.report_filename }}">
+                                <i class="bi bi-eye"></i> 查看文件：{{ record.report_filename }}
                             </a>
                             {% else %}
                             <span class="text-muted">-</span>

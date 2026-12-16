@@ -298,7 +298,7 @@ class QCService:
         upload_dir = os.path.join(QCService._order_upload_root(work_order_id), subfolder)
         os.makedirs(upload_dir, exist_ok=True)
 
-        safe_name = secure_filename(file.filename)
+        safe_name = QCService._safe_upload_name(file.filename)
         filename = f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{secrets.token_hex(4)}_{safe_name}"
         filepath = os.path.join(upload_dir, filename)
         file.save(filepath)
@@ -311,12 +311,21 @@ class QCService:
         upload_dir = os.path.join(QCService._workpiece_upload_root(workpiece_id), subfolder)
         os.makedirs(upload_dir, exist_ok=True)
 
-        safe_name = secure_filename(file.filename)
+        safe_name = QCService._safe_upload_name(file.filename)
         filename = f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{secrets.token_hex(4)}_{safe_name}"
         filepath = os.path.join(upload_dir, filename)
         file.save(filepath)
 
         return f"{subfolder}/{filename}"
+
+    @staticmethod
+    def _safe_upload_name(filename: str) -> str:
+        """Keep the extension when the original name contains only non-ASCII characters."""
+        safe_name = secure_filename(filename)
+        extension = QCService._get_file_extension(filename)
+        if extension and not safe_name.lower().endswith('.' + extension):
+            return f'file.{extension}'
+        return safe_name or 'file'
 
     @staticmethod
     def _remove_file(work_order_id: int, relative_path: str):
@@ -1060,10 +1069,11 @@ class QCService:
         )
 
     @staticmethod
-    def get_inspection_list(user: User, keyword: str = None, page: int = 1):
+    def get_inspection_list(user: User, keyword: str = None, page: int = 1, view: str = 'pending'):
         """Return the inspection list for the user scope."""
+        statuses = ['inspection_completed', 'accepted', 'rejected'] if view == 'history' else ['qc_completed', 'inspection_pending']
         query = QCWorkOrder.query.filter(
-            QCWorkOrder.status.in_(['qc_completed', 'inspection_pending'])
+            QCWorkOrder.status.in_(statuses)
         )
 
         if not user.is_superadmin:

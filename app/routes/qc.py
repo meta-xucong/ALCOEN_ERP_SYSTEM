@@ -3258,11 +3258,13 @@ def quality_inspection_list():
 
     page = request.args.get('page', 1, type=int)
     keyword = request.args.get('keyword', '')
+    view = 'history' if request.args.get('view') == 'history' else 'pending'
 
     pagination = QCService.get_inspection_list(
         user=user,
         keyword=keyword or None,
         page=page,
+        view=view,
     )
 
     return render_template(
@@ -3270,6 +3272,7 @@ def quality_inspection_list():
         orders=pagination.items,
         pagination=pagination,
         keyword=keyword,
+        view=view,
     )
 
 

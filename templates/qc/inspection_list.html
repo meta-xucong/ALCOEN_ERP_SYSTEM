@@ -10,9 +10,17 @@
     </h1>
 </div>
 
+<div class="d-flex gap-2 mb-3" aria-label="检测记录分类">
+    <a href="{{ url_for('qc.quality_inspection_list', view='pending', keyword=keyword) }}"
+       class="btn {{ 'btn-primary' if view == 'pending' else 'btn-outline-primary' }}">待检测</a>
+    <a href="{{ url_for('qc.quality_inspection_list', view='history', keyword=keyword) }}"
+       class="btn {{ 'btn-primary' if view == 'history' else 'btn-outline-primary' }}">已完成检测</a>
+</div>
+
 <div class="card mb-4">
     <div class="card-body">
         <form method="GET" action="" class="row g-2">
+            <input type="hidden" name="view" value="{{ view }}">
             <div class="col-md-6">
                 <input type="text" name="keyword" class="form-control" placeholder="批次编号 / 工件名称" value="{{ keyword }}">
             </div>
@@ -22,7 +30,7 @@
                 </button>
             </div>
             <div class="col-md-3">
-                <a href="{{ url_for('qc.quality_inspection_list') }}" class="btn btn-outline-secondary w-100">
+                <a href="{{ url_for('qc.quality_inspection_list', view=view) }}" class="btn btn-outline-secondary w-100">
                     <i class="bi bi-x-circle"></i> 重置
                 </a>
             </div>
@@ -65,7 +73,7 @@
                         <td class="text-end">{{ order.qc_completed_at.strftime('%Y-%m-%d %H:%M') if order.qc_completed_at else '-' }}</td>
                         <td class="text-center">
                             <a href="{{ url_for('qc.quality_inspection_detail', order_id=order.id) }}" class="btn btn-sm btn-outline-primary">
-                                <i class="bi bi-eye"></i> 查看/检测
+                                <i class="bi bi-eye"></i> {{ '查看检测文件' if view == 'history' else '查看/检测' }}
                             </a>
                         </td>
                     </tr>
@@ -73,7 +81,7 @@
                     <tr>
                         <td colspan="8" class="text-center py-5 text-muted">
                             <i class="bi bi-inbox" style="font-size: 2rem;"></i>
-                            <p class="mt-2">暂无待检测订单</p>
+                            <p class="mt-2">{{ '暂无已完成检测记录' if view == 'history' else '暂无待检测订单' }}</p>
                         </td>
                     </tr>
                     {% endfor %}
@@ -87,7 +95,7 @@
                 <ul class="pagination justify-content-center mb-0">
                     {% if pagination.has_prev %}
                     <li class="page-item">
-                        <a class="page-link" href="{{ url_for('qc.quality_inspection_list', page=pagination.prev_num, keyword=keyword) }}">上一页</a>
+                        <a class="page-link" href="{{ url_for('qc.quality_inspection_list', page=pagination.prev_num, keyword=keyword, view=view) }}">上一页</a>
                     </li>
                     {% else %}
                     <li class="page-item disabled"><span class="page-link">上一页</span></li>
@@ -99,7 +107,7 @@
                             <li class="page-item active"><span class="page-link">{{ p }}</span></li>
                             {% else %}
                             <li class="page-item">
-                                <a class="page-link" href="{{ url_for('qc.quality_inspection_list', page=p, keyword=keyword) }}">{{ p }}</a>
+                                <a class="page-link" href="{{ url_for('qc.quality_inspection_list', page=p, keyword=keyword, view=view) }}">{{ p }}</a>
                             </li>
                             {% endif %}
                         {% else %}
@@ -109,7 +117,7 @@
                     
                     {% if pagination.has_next %}
                     <li class="page-item">
-                        <a class="page-link" href="{{ url_for('qc.quality_inspection_list', page=pagination.next_num, keyword=keyword) }}">下一页</a>
+                        <a class="page-link" href="{{ url_for('qc.quality_inspection_list', page=pagination.next_num, keyword=keyword, view=view) }}">下一页</a>
                     </li>
                     {% else %}
                     <li class="page-item disabled"><span class="page-link">下一页</span></li>

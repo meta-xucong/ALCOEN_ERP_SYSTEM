@@ -1481,8 +1481,6 @@ def create_app(config_name='default'):
         static_folder='../static',
     )
 
-    uploads_root = os.path.join(app.static_folder, 'uploads')
-    
     # 加载配置
     app.config.from_object(config[config_name])
 
@@ -1551,6 +1549,7 @@ def create_app(config_name='default'):
         """Serve uploaded files stored under the static/uploads directory."""
         path_parts = filename.replace('\\', '/').split('/')
         ai_cats_root = path_parts[0] if path_parts else ''
+        mimetype = None
         if ai_cats_root in {'qc', 'research', 'assembly'}:
             from app.models import User
             from app.services.assembly_service import AssemblyService
@@ -1584,7 +1583,22 @@ def create_app(config_name='default'):
 
             if resource is None:
                 abort(403)
-        return send_from_directory(uploads_root, filename)
+
+            # Older Chinese-named QC reports were sometimes saved without a
+            # file extension. Use their stored type only after the order's
+            # normal visibility check, without changing the existing file.
+            if ai_cats_root == 'qc' and path_parts[1] != 'workpieces' and not os.path.splitext(filename)[1]:
+                relative_path = '/'.join(path_parts[2:])
+                report = next((record for record in resource.inspection_records
+                               if record.report_file_path == relative_path), None)
+                if report:
+                    mimetype = {
+                        'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'png': 'image/png',
+                        'gif': 'image/gif', 'webp': 'image/webp', 'bmp': 'image/bmp',
+                        'pdf': 'application/pdf',
+                    }.get((report.report_file_type or '').lower())
+        uploads_root = os.path.join(app.static_folder, 'uploads')
+        return send_from_directory(uploads_root, filename, mimetype=mimetype)
     
     # 注册模板全局变量
     @app.context_processor
