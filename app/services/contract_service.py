@@ -760,6 +760,11 @@ class ContractService:
         if invoice_statuses:
             from sqlalchemy import case, func, or_
 
+            no_invoice_required = db.session.query(PaymentRecord.id).filter(
+                PaymentRecord.contract_id == Contract.id,
+                PaymentRecord.payment_amount == 0,
+                PaymentRecord.invoice_amount == 0,
+            ).exists()
             payment_invoice_amount = db.session.query(
                 func.coalesce(func.sum(PaymentRecord.invoice_amount), 0)
             ).filter(
@@ -806,12 +811,14 @@ class ContractService:
             )
             partially_invoiced_expr = has_invoice_expr & ~fully_invoiced_expr
             invoice_filters = []
+            if 'not_required' in invoice_statuses:
+                invoice_filters.append(no_invoice_required)
             if 'invoiced' in invoice_statuses:
-                invoice_filters.append(fully_invoiced_expr)
+                invoice_filters.append(~no_invoice_required & fully_invoiced_expr)
             if 'partial' in invoice_statuses:
-                invoice_filters.append(partially_invoiced_expr)
+                invoice_filters.append(~no_invoice_required & partially_invoiced_expr)
             if 'not_invoiced' in invoice_statuses:
-                invoice_filters.append(~has_invoice_expr)
+                invoice_filters.append(~no_invoice_required & ~has_invoice_expr)
             if invoice_filters:
                 query = query.filter(or_(*invoice_filters))
         

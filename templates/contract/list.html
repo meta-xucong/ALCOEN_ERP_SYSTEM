@@ -116,6 +116,10 @@
                             <input class="form-check-input" type="checkbox" name="invoice_status" value="not_invoiced" id="invoice-none" {% if 'not_invoiced' in invoice_statuses %}checked{% endif %}>
                             <label class="form-check-label" for="invoice-none">未开票</label>
                         </div>
+                        <div class="form-check">
+                            <input class="form-check-input" type="checkbox" name="invoice_status" value="not_required" id="invoice-not-required" {% if 'not_required' in invoice_statuses %}checked{% endif %}>
+                            <label class="form-check-label" for="invoice-not-required">不需要开票</label>
+                        </div>
                     </div>
                 </div>
             </div>
