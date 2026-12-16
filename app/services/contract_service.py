@@ -1,10 +1,15 @@
 """
 合同服务类 - v1.2 核心
 """
+from math import isfinite
 from typing import Optional, List, Dict
 from datetime import datetime, date, timezone, timedelta
 from app import db
 from app.models import Contract, ContractProduct, Transaction, Product, PaymentRecord
+from app.services.contract_rules import (
+    delivery_breakdown, filter_reminders, set_requirements, validate_delivery, validate_requirements,
+)
+from sqlalchemy.orm import selectinload
 
 
 class ContractService:
@@ -51,7 +56,7 @@ class ContractService:
 
     @staticmethod
     def _normalize_contract_amounts(total_value: float, actual_received_value: float = None) -> tuple:
-        """规范化合同总价、实收金额、折扣金额。"""
+        """规范化合同总价、约定应收金额、折扣金额。"""
         total = ContractService._to_float2(total_value, 0.0)
         actual = total if actual_received_value is None else ContractService._to_float2(actual_received_value, total)
         actual = max(0.0, actual)
@@ -126,6 +131,7 @@ class ContractService:
             tz = timezone(timedelta(hours=8))
             now = datetime.now(tz).strftime('%Y-%m-%d %H:%M:%S')
             contract.remark = f"[{now}] 创建合同，计划发货 {len(products_data)} 种产品"
+            set_requirements(contract, contract_data, contract_data.get('operator') or '创建人')
             
             # 创建产品计划 [v1.3] 自动保存新产品到产品库
             from app.services.product_service import ProductService
@@ -185,7 +191,7 @@ class ContractService:
                 db.session.add(cp)
             
             if auto_commit:
-                db.session.commit()
+                ContractService.check_completion(contract.id)
             return contract
             
         except Exception as e:
@@ -228,9 +234,15 @@ class ContractService:
         # 追加备注
         if data.get('remark_append'):
             contract.append_remark(data['remark_append'])
-        
-        if auto_commit:
-            db.session.commit()
+        try:
+            set_requirements(contract, data, data.get('operator') or '经办人')
+            if auto_commit:
+                validate_requirements(contract)
+                ContractService.check_completion(contract.id)
+        except ValueError:
+            if auto_commit:
+                db.session.rollback()
+            raise
         return contract
     
     @staticmethod
@@ -269,14 +281,13 @@ class ContractService:
         
         # 检查发货数量是否超过合同数量
         quantity = ContractService._to_float2(transaction_data.get('quantity', 0))
-        if cp and is_new:
-            # [v1.3修复] 仅对新记录进行数量验证
-            delivered = cp.get_delivered_quantity()
-            remaining = cp.quantity - delivered
-            if quantity > remaining:
-                raise ValueError(f"发货数量({quantity})不能超过剩余未发数量({remaining})")
-        
-        if quantity <= 0:
+        if not cp:
+            raise ValueError('请明确选择对应的产品计划行。')
+        # Whole-form edits are validated once, after all replacements and deletions.
+        if auto_commit and quantity > round(cp.quantity - cp.get_delivered_quantity(), 2):
+            raise ValueError(f'产品 {cp.product_code} 的发货数量超过剩余未发数量。')
+
+        if not isfinite(quantity) or quantity <= 0:
             raise ValueError("发货数量必须大于0")
         
         # 检查经手人
@@ -295,6 +306,8 @@ class ContractService:
         
         delivery_date = parse_date(transaction_data.get('delivery_date'))
         invoice_date = parse_date(transaction_data.get('invoice_date'))
+        if auto_commit and invoice_date and contract.invoice_waived:
+            raise ValueError('该合同不需要开票，请先修改开票设置。')
         
         if not delivery_date:
             raise ValueError("发货日期不能为空")
@@ -368,6 +381,8 @@ class ContractService:
         
         payment_amount = ContractService._to_float2(payment_data.get('payment_amount', 0))
         invoice_amount = ContractService._to_float2(payment_data.get('invoice_amount', 0))
+        if not isfinite(payment_amount) or not isfinite(invoice_amount):
+            raise ValueError('金额格式无效，请核对。')
         if payment_amount < 0:
             raise ValueError("回款金额不能为负数")
         if invoice_amount < 0:
@@ -376,6 +391,10 @@ class ContractService:
             payment_amount = None
         if invoice_amount == 0 and payment_data.get('invoice_amount') in (None, ''):
             invoice_amount = None
+        if auto_commit and payment_amount and contract.payment_waived:
+            raise ValueError('该合同不需要回款，请先修改回款设置。')
+        if auto_commit and invoice_amount and contract.invoice_waived:
+            raise ValueError('该合同不需要开票，请先修改开票设置。')
         if payment_amount is None and invoice_amount is None:
             raise ValueError("回款金额和开票金额至少填写一个")
         
@@ -476,45 +495,14 @@ class ContractService:
             }
         """
         contract = Contract.query.get_or_404(contract_id)
-        
-        products_stats = []
-        total_planned_qty = 0.0
-        total_delivered_qty = 0.0
-        total_remaining_qty = 0.0
-        products_planned_value = 0.0
-        total_delivered_value = 0.0
-        total_remaining_value = 0.0
-        
-        for cp in contract.contract_products:
-            planned_qty = ContractService._to_float2(cp.quantity)
-            delivered_qty = ContractService._to_float2(cp.get_delivered_quantity())
-            remaining_qty = ContractService._to_float2(cp.get_remaining_quantity())
-            
-            planned_value = ContractService._to_float2(cp.total)
-            delivered_value = ContractService._to_float2(cp.get_delivered_value())
-            remaining_value = ContractService._to_float2(cp.get_remaining_value())
-            
-            products_stats.append({
-                'product_id': cp.id,
-                'product_code': cp.product_code,
-                'product_name': cp.product_name,
-                'planned_qty': planned_qty,
-                'delivered_qty': delivered_qty,
-                'remaining_qty': remaining_qty,
-                'planned_value': planned_value,
-                'delivered_value': delivered_value,
-                'remaining_value': remaining_value
-            })
-            
-            total_planned_qty += planned_qty
-            total_delivered_qty += delivered_qty
-            total_remaining_qty += remaining_qty
-            products_planned_value += planned_value
-            total_delivered_value += delivered_value
-            total_remaining_value += remaining_value
-        
-        is_completed = total_remaining_qty == 0 and total_planned_qty > 0
-        
+        delivery = delivery_breakdown(contract)
+        products_stats = delivery['products']
+        total_planned_qty = sum(r['planned_qty'] for r in products_stats)
+        total_delivered_qty = sum(t.quantity for t in contract.transactions)
+        total_remaining_qty = sum(r['remaining_qty'] for r in products_stats)
+        products_planned_value = sum(r['planned_value'] for r in products_stats)
+        total_delivered_value = sum(t.total_price_with_tax or 0 for t in contract.transactions)
+        total_remaining_value = sum(r['remaining_value'] for r in products_stats)
         # [v1.3] 从 PaymentRecord 表计算总回款金额
         total_planned_value = ContractService._to_float2(contract.total_value, products_planned_value)
         target_receivable_value = ContractService._to_float2(
@@ -528,7 +516,7 @@ class ContractService:
         total_paid_value = ContractService._to_float2(
             sum((p.payment_amount or 0) for p in contract.payment_records)
         )
-        total_unpaid_value = ContractService._to_float2(target_receivable_value - total_paid_value)
+        total_unpaid_value = 0 if contract.payment_waived else ContractService._to_float2(target_receivable_value - total_paid_value)
         
         return {
             'products': products_stats,
@@ -542,54 +530,43 @@ class ContractService:
             'total_remaining_value': ContractService._to_float2(total_remaining_value),
             'total_paid_value': total_paid_value,  # [LOGIC-7] 已回款金额
             'total_unpaid_value': max(0, total_unpaid_value),  # [LOGIC-7] 未回款金额
-            'is_completed': is_completed,
+            'is_completed': contract.status == 'completed',
+            'unmatched': delivery['unmatched'],
+            'invalid': delivery['invalid'],
+            'excess': delivery['excess'],
+            'invoice_status': contract.get_invoice_summary()['status'],
+            'payment_waived': contract.payment_waived,
+            'invoice_waived': contract.invoice_waived,
+            'follow_ups': contract.follow_ups,
             'contract_status': contract.status,
             'delivery_status': contract.delivery_status,  # [LOGIC-7]
             'payment_status': contract.payment_status  # [LOGIC-7]
         }
     
     @staticmethod
-    def check_completion(contract_id: int, *, auto_commit: bool = True) -> dict:
-        """[LOGIC-7] 检查合同完成状态，分别计算发货和回款状态"""
-        # Re-read relationship collections after inserts/deletes in this transaction.
+    def check_completion(contract_id: int, *, auto_commit: bool = True,
+                         validate_changes=False, previous_delivery=None) -> dict:
+        """Recalculate on a write only. Invoicing and missing dates are separate reminders."""
         db.session.flush()
         db.session.expire_all()
-        stats = ContractService.get_statistics(contract_id)
-        contract = Contract.query.get(contract_id)
-        
+        contract = db.session.get(Contract, contract_id)
         if not contract:
             return {'delivery_completed': False, 'payment_completed': False}
-        
-        # 计算发货状态
-        total_planned_qty = stats['total_planned_qty']
-        total_delivered_qty = stats['total_delivered_qty']
-        
-        if total_planned_qty == 0:
-            delivery_status = 'pending'
-        elif total_delivered_qty >= total_planned_qty:
-            delivery_status = 'completed'
-        elif total_delivered_qty > 0:
-            delivery_status = 'partial'
+        delivery = delivery_breakdown(contract)
+        if validate_changes:
+            validate_delivery(delivery, previous_delivery)
+        validate_requirements(contract)
+        delivery_status = delivery['delivery_status']
+        target = ContractService._to_float2(
+            contract.actual_received_value if contract.actual_received_value is not None else contract.total_value)
+        paid = round(sum(p.payment_amount or 0 for p in contract.payment_records), 2)
+        if contract.payment_waived:
+            payment_status = 'not_required'
+        elif paid >= target:
+            payment_status = 'completed'
         else:
-            delivery_status = 'pending'
-        
-        # 计算回款状态（仅以实收金额目标作为完成基准）
-        target_receivable_value = ContractService._to_float2(stats.get('target_receivable_value', 0))
-        total_paid_value = ContractService._to_float2(stats.get('total_paid_value', 0))
-        has_zero_value_exemption = any(record.is_zero_value_exemption for record in contract.payment_records)
-        
-        if has_zero_value_exemption:
-            payment_status = 'completed'
-        elif target_receivable_value <= 0:
-            payment_status = 'completed'
-        elif total_paid_value >= target_receivable_value:
-            payment_status = 'completed'
-        elif total_paid_value > 0:
-            payment_status = 'partial'
-        else:
-            payment_status = 'pending'
-        
-        # 更新状态字段
+            payment_status = 'partial' if paid > 0 else 'pending'
+        payment_completed = payment_status in ('not_required', 'completed')
         old_delivery_status = contract.delivery_status
         old_payment_status = contract.payment_status
         
@@ -597,10 +574,10 @@ class ContractService:
         contract.payment_status = payment_status
         
         # 如果发货和回款都完成，则合同总状态为完成
-        if delivery_status == 'completed' and payment_status == 'completed':
+        if delivery_status == 'completed' and payment_completed:
             if contract.status != 'completed':
                 contract.status = 'completed'
-                contract.append_remark("合同完成：发货和回款全部完成")
+                contract.append_remark('合同完成：已逐行发货，回款已完成或无需回款')
         else:
             if contract.status == 'completed':
                 contract.status = 'pending'
@@ -612,7 +589,7 @@ class ContractService:
             contract.append_remark(f"发货状态更新：{status_text}")
         
         if old_payment_status != payment_status:
-            status_text = '不需要' if has_zero_value_exemption else {'completed': '完成', 'partial': '部分', 'pending': '未'}[payment_status]
+            status_text = {'not_required': '不需要', 'completed': '完成', 'partial': '部分', 'pending': '未'}[payment_status]
             contract.append_remark(f"回款状态更新：{status_text}")
         
         if auto_commit:
@@ -622,7 +599,7 @@ class ContractService:
             'delivery_status': delivery_status,
             'payment_status': payment_status,
             'delivery_completed': delivery_status == 'completed',
-            'payment_completed': payment_status == 'completed'
+            'payment_completed': payment_completed
         }
     
     @staticmethod
@@ -714,10 +691,15 @@ class ContractService:
         owner: str = None,
         dept_or_manager: str = None,
         department: str | list[str] = None,
-        created_by: int = None
+        created_by: int = None,
+        todo: str = None,
     ):
         """[v1.3] 获取合同列表 - 支持按部门或负责人筛选, [v1.4] 添加权限过滤"""
-        query = Contract.query
+        query = Contract.query.options(
+            selectinload(Contract.contract_products), selectinload(Contract.transactions),
+            selectinload(Contract.payment_records),
+        )
+        query = filter_reminders(query, todo)
         
         if contract_no:
             query = query.filter(Contract.contract_no.contains(contract_no))
@@ -731,25 +713,13 @@ class ContractService:
         if delivery_statuses:
             query = query.filter(Contract.delivery_status.in_(delivery_statuses))
 
-        if payment_statuses or invoice_statuses:
-            no_payment_or_invoice_required = db.session.query(PaymentRecord.id).filter(
-                PaymentRecord.contract_id == Contract.id,
-                PaymentRecord.payment_amount == 0,
-                PaymentRecord.invoice_amount == 0,
-            ).exists()
-
         if payment_statuses:
             from sqlalchemy import or_
-            payment_filters = []
-            if 'not_required' in payment_statuses:
-                payment_filters.append(no_payment_or_invoice_required)
-            ordinary_statuses = [value for value in payment_statuses if value != 'not_required']
-            if ordinary_statuses:
-                payment_filters.append(
-                    ~no_payment_or_invoice_required & Contract.payment_status.in_(ordinary_statuses)
-                )
-            query = query.filter(or_(*payment_filters))
-        
+            ordinary = [s for s in payment_statuses if s in ('pending', 'partial', 'completed')]
+            query = query.filter(or_(
+                Contract.payment_waived if 'not_required' in payment_statuses else False,
+                ~Contract.payment_waived & Contract.payment_status.in_(ordinary),
+            ))
         # [问题4] 按归属人筛选（兼容旧版）
         if owner:
             query = query.filter(Contract.owner.contains(owner))
@@ -779,7 +749,7 @@ class ContractService:
         if created_by:
             query = query.filter(Contract.created_by_id == created_by)
 
-        if invoice_statuses:
+        if invoice_statuses or todo == 'invoice':
             from sqlalchemy import case, func, or_
 
             payment_invoice_amount = db.session.query(
@@ -827,15 +797,18 @@ class ContractService:
                 )
             )
             partially_invoiced_expr = has_invoice_expr & ~fully_invoiced_expr
+            if todo == 'invoice':
+                query = query.filter(Contract.status == 'completed', ~Contract.invoice_waived, ~fully_invoiced_expr)
             invoice_filters = []
-            if 'not_required' in invoice_statuses:
-                invoice_filters.append(no_payment_or_invoice_required)
-            if 'invoiced' in invoice_statuses:
-                invoice_filters.append(~no_payment_or_invoice_required & fully_invoiced_expr)
-            if 'partial' in invoice_statuses:
-                invoice_filters.append(~no_payment_or_invoice_required & partially_invoiced_expr)
-            if 'not_invoiced' in invoice_statuses:
-                invoice_filters.append(~no_payment_or_invoice_required & ~has_invoice_expr)
+            requested = invoice_statuses or []
+            if 'not_required' in requested:
+                invoice_filters.append(Contract.invoice_waived)
+            if 'invoiced' in requested:
+                invoice_filters.append(~Contract.invoice_waived & fully_invoiced_expr)
+            if 'partial' in requested:
+                invoice_filters.append(~Contract.invoice_waived & partially_invoiced_expr)
+            if 'not_invoiced' in requested:
+                invoice_filters.append(~Contract.invoice_waived & ~has_invoice_expr)
             if invoice_filters:
                 query = query.filter(or_(*invoice_filters))
         
@@ -933,13 +906,14 @@ class ContractService:
         contract.append_remark(f"{action}产品计划: {data['product_code']} x{quantity}")
         
         if auto_commit:
-            db.session.commit()
+            ContractService.check_completion(contract_id)
         return cp
     
     @staticmethod
     def update_contract_product(cp_id: int, data: dict, *, auto_commit: bool = True) -> ContractProduct:
         """[修复] 更新产品计划 - 移动到ContractService类中"""
         cp = ContractProduct.query.get_or_404(cp_id)
+        prior = delivery_breakdown(cp.contract) if auto_commit else None
 
         from app.services.product_service import ProductService
 
@@ -1015,7 +989,11 @@ class ContractService:
             contract.discount_value = new_discount
             contract.append_remark(f"修改产品计划: {cp.product_code}")
             if auto_commit:
-                db.session.commit()
+                try:
+                    ContractService.check_completion(cp.contract_id, validate_changes=True, previous_delivery=prior)
+                except Exception:
+                    db.session.rollback()
+                    raise
         
         return cp
     
@@ -1051,7 +1029,7 @@ class ContractService:
             contract.append_remark(f"删除产品计划: {cp.product_code}")
         
         if auto_commit:
-            db.session.commit()
+            ContractService.check_completion(contract_id)
         return True
     
     @staticmethod

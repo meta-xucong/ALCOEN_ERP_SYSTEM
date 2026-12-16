@@ -4,6 +4,7 @@
 from app import db
 from app.models import Transaction
 from app.services.contract_service import ContractService
+from app.services.contract_rules import delivery_breakdown
 
 
 class TransactionService:
@@ -53,6 +54,7 @@ class TransactionService:
             更新后的交易记录对象
         """
         transaction = Transaction.query.get_or_404(transaction_id)
+        prior = delivery_breakdown(transaction.contract) if transaction.contract_id else None
         
         transaction.company_name = data['company_name']
         transaction.product_id = data.get('product_id')
@@ -65,13 +67,19 @@ class TransactionService:
         transaction.price_with_tax = float(data['price_with_tax'])
         transaction.handler = data.get('handler') or transaction.handler or '系统录入'
         transaction.delivery_date = data['delivery_date']
-        transaction.invoice_date = data.get('invoice_date')
+        transaction.invoice_date = data.get('invoice_date', transaction.invoice_date)
         transaction.contract_no = data.get('contract_no')
         transaction.remark = data.get('remark')
         
-        if transaction.contract_id:
-            ContractService.check_completion(transaction.contract_id, auto_commit=False)
-        db.session.commit()
+        try:
+            if transaction.contract_id:
+                ContractService.check_completion(
+                    transaction.contract_id, auto_commit=False, validate_changes=True, previous_delivery=prior
+                )
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
         
         return transaction
     

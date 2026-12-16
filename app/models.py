@@ -388,7 +388,17 @@ class Contract(db.Model):
     status: Mapped[str] = mapped_column(String(20), default='pending')  # pending/completed (总状态)
     # [LOGIC-7] 拆分完成状态
     delivery_status: Mapped[str] = mapped_column(String(20), default='pending')  # pending/partial/completed
-    payment_status: Mapped[str] = mapped_column(String(20), default='pending')  # pending/partial/completed
+    payment_status: Mapped[str] = mapped_column(String(20), default='pending')  # pending/partial/completed/not_required
+    payment_waived: Mapped[bool] = mapped_column(Boolean, default=False, server_default='0')
+    invoice_waived: Mapped[bool] = mapped_column(Boolean, default=False, server_default='0')
+    payment_waiver_reason: Mapped[str | None] = mapped_column(Text)
+    invoice_waiver_reason: Mapped[str | None] = mapped_column(Text)
+
+    @property
+    def follow_ups(self):
+        """Read-only reminders for the contract list and details."""
+        from app.services.contract_rules import follow_ups
+        return follow_ups(self)
     # [v1.3] 归属部门和负责人（二级结构）
     department: Mapped[str] = mapped_column(String(100), nullable=True, index=True)
     manager: Mapped[str] = mapped_column(String(100), nullable=True, index=True)
@@ -397,8 +407,8 @@ class Contract(db.Model):
     # [v1.4] 合同创建人
     created_by_id: Mapped[int] = mapped_column(ForeignKey('users.id'), nullable=True)
     total_value: Mapped[float] = mapped_column(Float, default=0)
-    actual_received_value: Mapped[float] = mapped_column(Float, default=0)  # 实收金额（回款完成判断基准）
-    discount_value: Mapped[float] = mapped_column(Float, default=0)  # 折扣金额（总价 - 实收金额）
+    actual_received_value: Mapped[float] = mapped_column(Float, default=0)  # 约定应收金额
+    discount_value: Mapped[float] = mapped_column(Float, default=0)  # 折扣金额（总价 - 约定应收金额）
     remark: Mapped[str] = mapped_column(Text, nullable=True)  # 自动记录修改日志
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
@@ -455,7 +465,7 @@ class Contract(db.Model):
 
     def get_payment_status_display(self):
         """[v1.4] 获取回款状态显示：部分回款黄色，未回款红色"""
-        if any(record.is_zero_value_exemption for record in self.payment_records):
+        if self.payment_waived:
             return {'text': '不需要回款', 'class': 'secondary', 'badge': 'bg-secondary'}
         status_map = {
             'completed': {'text': '回款完成', 'class': 'success', 'badge': 'bg-success'},
@@ -483,9 +493,6 @@ class Contract(db.Model):
         """
         payment_records = self.payment_records or []
         transactions = self.transactions or []
-        has_zero_value_exemption = any(
-            record.is_zero_value_exemption for record in payment_records
-        )
         target_amount = round(
             float(
                 self.actual_received_value
@@ -525,7 +532,7 @@ class Contract(db.Model):
             invoiced_amount = legacy_invoice_amount
             has_invoice = has_legacy_invoice_marker
 
-        if has_zero_value_exemption:
+        if self.invoice_waived:
             status = 'not_required'
         elif not has_invoice:
             status = 'not_invoiced'
@@ -702,19 +709,24 @@ class PaymentRecord(db.Model):
 
     @property
     def is_zero_value_exemption(self) -> bool:
-        """Whether this record explicitly marks a no-payment/no-invoice giveaway."""
+        """Identify a legacy zero row only. It cannot change the contract requirements."""
         return self.payment_amount == 0 and self.invoice_amount == 0
 
     @property
     def status_flags(self) -> list[str]:
         flags: list[str] = []
-        if self.is_zero_value_exemption:
-            flags.append('不需要回款/开票')
-            return flags
+        if self.has_payment and not self.payment_date:
+            flags.append('回款日期待补')
+        if self.has_invoice and not self.invoice_date:
+            flags.append('开票日期待补')
+        if self.invoice_date and not self.has_invoice and not (self.contract and self.contract.invoice_waived):
+            flags.append('开票金额待核实')
         if self.has_payment and not self.has_invoice:
-            flags.append('已回款，未开票')
+            flags.append('仅回款')
         if self.has_invoice and not self.has_payment:
-            flags.append('已开票，未回款')
+            flags.append('仅开票')
+        if self.is_zero_value_exemption:
+            flags.append('零金额记录')
         return flags
 
 

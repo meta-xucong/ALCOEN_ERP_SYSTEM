@@ -28,12 +28,14 @@ def test_payment_filters_match_display_and_preserve_combinations(app, client, lo
     with app.app_context():
         owner = base_data['owner_user_id']
         gift = _contract('PAY-GIFT-COMPLETED', owner, 'completed')
-        _payment(gift, 0, 0)
+        gift.payment_waived = gift.invoice_waived = True
+        gift.payment_waiver_reason = gift.invoice_waiver_reason = 'Gift'
         gift_partial = _contract('PAY-GIFT-PARTIAL', owner, 'partial')
         _payment(gift_partial, 0, 0)
         _payment(gift_partial, 20, 20)
         gift_pending = _contract('PAY-GIFT-PENDING', owner, 'pending')
-        _payment(gift_pending, 0, 0)
+        gift_pending.payment_waived = gift_pending.invoice_waived = True
+        gift_pending.payment_waiver_reason = gift_pending.invoice_waiver_reason = 'Gift'
         null_payment = _contract('PAY-NULL-PAYMENT', owner, 'completed')
         _payment(null_payment, None, 0)
         null_invoice = _contract('PAY-NULL-INVOICE', owner, 'pending')
@@ -44,7 +46,7 @@ def test_payment_filters_match_display_and_preserve_combinations(app, client, lo
         db.session.commit()
 
         expected = {
-            gift.id: 'not_required', gift_partial.id: 'not_required', gift_pending.id: 'not_required',
+            gift.id: 'not_required', gift_partial.id: 'partial', gift_pending.id: 'not_required',
             null_payment.id: 'completed', null_invoice.id: 'pending', full.id: 'completed',
             partial.id: 'partial', pending.id: 'pending',
         }
@@ -54,7 +56,7 @@ def test_payment_filters_match_display_and_preserve_combinations(app, client, lo
         assert gift.get_payment_status_display()['text'] == '不需要回款'
         assert {c.id for c in ContractService.get_contract_list(
             per_page=100, payment_statuses=['not_required'], invoice_statuses=['not_required'],
-        ).items} == {gift.id, gift_partial.id, gift_pending.id}
+        ).items} == {gift.id, gift_pending.id}
         assert not ContractService.get_contract_list(
             per_page=100, payment_statuses=['not_required'], invoice_statuses=['not_invoiced'],
         ).items
@@ -79,7 +81,8 @@ def test_payment_exemption_filter_survives_pagination(app, client, login, base_d
         for i in range(21):
             contract = _contract(f'PAY-EXEMPT-PAGE-{i:02}', base_data['owner_user_id'], 'completed',
                                  datetime(2026, 1, 1) + timedelta(minutes=i))
-            _payment(contract, 0, 0)
+            contract.payment_waived = True
+            contract.payment_waiver_reason = 'Gift'
         db.session.commit()
 
     login(base_data['superadmin_id'])

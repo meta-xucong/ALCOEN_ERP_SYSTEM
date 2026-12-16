@@ -151,6 +151,12 @@ def _run_lightweight_schema_upgrades():
     """Apply additive QC schema upgrades for SQLite deployments without Alembic."""
     inspector = inspect(db.engine)
 
+    if db.engine.dialect.name == 'sqlite' and inspector.has_table('contracts'):
+        from migrate_contract_rules import COLUMNS, upgrade
+        if not COLUMNS.keys() <= {column['name'] for column in inspector.get_columns('contracts')}:
+            with db.engine.connect() as connection:
+                upgrade(connection.connection.driver_connection)
+
     if not inspector.has_table('user_departments'):
         with db.engine.begin() as connection:
             connection.exec_driver_sql(

@@ -82,8 +82,10 @@ def test_prefilled_payment_rows_do_not_keep_amounts_linked(client, login, base_d
     add_with_data = html.split("function addPaymentRowWithData", 1)[1].split(
         "// [v1.4]", 1
     )[0]
-    assert "bindPaymentRowBehavior(row, { autoFollowInvoice: false });" in add_with_data
-    assert "const autoFollowLockedOff = options.autoFollowInvoice === false;" in html
+    assert "bindPaymentRowBehavior(row);" in add_with_data
+    assert "autoFollowInvoice" not in html
+    assert "invoiceAmountInput.value = amountInput.value" not in html
+    assert 'name="payment_waived"' in html and 'name="invoice_waived"' in html
 
 
 def test_logistics_edit_page_contains_autofill_helpers(app, client, login):

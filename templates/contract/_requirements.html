@@ -1,0 +1,28 @@
+<div class="row g-3 mb-3">
+    {% for kind, label in [('payment', '回款'), ('invoice', '开票')] %}
+    {% set waived = contract and contract|attr(kind ~ '_waived') %}
+    <div class="col-md-6">
+        <label class="form-label" for="{{ kind }}_waived">{{ label }}要求</label>
+        <select class="form-select" id="{{ kind }}_waived" name="{{ kind }}_waived">
+            <option value="0" {% if not waived %}selected{% endif %}>需要{{ label }}</option>
+            <option value="1" {% if waived %}selected{% endif %}>不需要{{ label }}</option>
+        </select>
+        <div class="mt-2" id="{{ kind }}_reason_group" {% if not waived %}hidden{% endif %}>
+            <label class="form-label" for="{{ kind }}_waiver_reason">不需要{{ label }}的原因 *</label>
+            <input class="form-control" id="{{ kind }}_waiver_reason" name="{{ kind }}_waiver_reason"
+                   maxlength="300" value="{{ (contract|attr(kind ~ '_waiver_reason') or '') if waived else '' }}"
+                   {% if waived %}required{% else %}disabled{% endif %}>
+        </div>
+        <div class="small text-danger mt-1" role="alert" id="{{ kind }}_conflict" hidden></div>
+    </div>
+    {% endfor %}
+</div>
+<div class="bg-body-tertiary border rounded p-2 mb-3 small">
+    <div class="d-flex flex-wrap gap-3 mb-1">
+        <span>已回款金额 <strong id="payment-total"></strong></span>
+        <span>已登记开票金额 <strong id="invoice-total"></strong></span>
+    </div>
+    <div id="invoice-review" class="text-warning-emphasis" hidden></div>
+    发货和回款完成后，合同显示已完成。仍需开票时，系统会另列开票待办。
+    <br>回款和开票可分别登记。暂缺日期可先保存，系统会提醒补录。
+</div>

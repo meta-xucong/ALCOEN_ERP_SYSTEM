@@ -3,6 +3,8 @@
 """
 from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify, send_file, g, current_app
 import os
+from math import isfinite
+from app.services.contract_rules import delivery_breakdown, set_requirements
 from datetime import datetime
 from urllib.parse import urlsplit
 from app.forms import ContractForm, ContractProductForm, ContractTransactionForm
@@ -46,7 +48,7 @@ def _save_failed(files, error):
     flash(f'保存失败：{message}', 'error')
 
 
-def _finish_save(contract, files, message, *, return_to=None, logistics=False):
+def _finish_save(contract, files, message, *, return_to=None, logistics=False, previous_delivery=None):
     """Commit the whole form once. Delete existing files only after commit."""
     if request.form.getlist('deleted_document_ids') and (
         logistics or not g.current_user.can_edit_contract_basic(contract)
@@ -61,11 +63,14 @@ def _finish_save(contract, files, message, *, return_to=None, logistics=False):
                 pending.remove(str(row.id))
         if pending:
             raise StaleEdit('附件列表已变更，未保存，请打开最新版核对。')
+    if not logistics and g.current_user.can_view_financial():
+        set_requirements(contract, request.form, g.current_user.real_name or g.current_user.username)
+    ContractService.check_completion(contract.id, auto_commit=False, validate_changes=True,
+                                     previous_delivery=previous_delivery)
     files.add(contract, request.files.getlist('images'), images=True)
     if not logistics:
         files.add(contract, request.files.getlist('contract_documents'), images=False)
     destination = url_for('contract.view_contract', id=contract.id, return_to=return_to)
-    ContractService.check_completion(contract.id, auto_commit=False)
     files.commit()
     flash(message, 'success')
     if _uses_save_json():
@@ -145,9 +150,12 @@ def _to_float2_or_none(value):
     if value in (None, ''):
         return None
     try:
-        return round(float(value), 2)
+        result = round(float(value), 2)
+        if isfinite(result):
+            return result
     except (TypeError, ValueError):
-        return None
+        pass
+    raise ValueError('金额格式无效，请核对。')
 
 
 def _to_int(value, default=None):
@@ -181,12 +189,12 @@ def _resolve_contract_product(
     product_row_map=None,
     used_ids=None,
     current_product=None,
+    delivery=False,
 ):
     """Resolve a contract product without collapsing duplicate product codes.
 
-    Newer forms submit a stable row reference such as ``row:2``. Older forms
-    submit only the product code, so keep a deterministic first-unused fallback
-    for backwards compatibility.
+    Current forms submit a row reference. Only an unambiguous plan or the existing
+    assignment may be used for a delivery from an older form without a reference.
     """
     product_row_map = product_row_map or {}
     used_ids = used_ids or set()
@@ -221,6 +229,8 @@ def _resolve_contract_product(
         for product in contract_products:
             if product.id == product_id:
                 return product
+    if normalized_ref:
+        raise ValueError('找不到对应的产品计划行，请重新选择。')
 
     if current_product is not None and (
         not normalized_code or current_product.product_code == normalized_code
@@ -228,6 +238,8 @@ def _resolve_contract_product(
         return current_product
 
     if normalized_code:
+        if delivery and sum(p.product_code == normalized_code for p in contract_products) > 1:
+            raise ValueError('产品编码对应多行计划，请明确选择该笔发货的计划行。')
         candidates = [
             product
             for product in contract_products
@@ -252,6 +264,116 @@ def _parse_optional_date(value):
     if not value:
         return None
     return datetime.strptime(value, '%Y-%m-%d').date()
+
+
+def _delivery_quantity(raw):
+    value = _to_float2(raw)
+    if not isfinite(value) or value <= 0:
+        raise ValueError('发货数量必须大于 0，请核对发货明细。')
+    return value
+
+
+def _add_delivery_row(contract, prefix, products, used_ids, batch_no, *, row_map=None, logistics=False):
+    form = request.form
+    code = (form.get(prefix + 'contract_product_id') or '').strip()
+    ref = form.get(prefix + 'contract_product_ref')
+    if not code and not ref and not any(form.get(prefix + k) for k in ('quantity', 'remark', 'invoice_date')):
+        return batch_no
+    product = _resolve_contract_product(products, product_ref=ref, product_code=code,
+                                        product_row_map=row_map, used_ids=used_ids, delivery=True)
+    if not product or (code and product.product_code != code):
+        raise ValueError('新增发货记录必须选择匹配的产品计划行。')
+    used_ids.add(product.id)
+    batch_no = batch_no or _build_delivery_batch_no(contract)
+    ContractService.add_transaction(contract.id, {
+        'contract_product_id': product.id,
+        'quantity': _delivery_quantity(form.get(prefix + 'quantity')),
+        'unit': form.get(prefix + 'unit') or product.unit,
+        'price_with_tax': _to_float2(form.get(prefix + 'price')),
+        'delivery_batch_no': batch_no,
+        'handler': form.get(prefix + 'handler', ''),
+        'delivery_date': form.get(prefix + 'delivery_date'),
+        'invoice_date': None if logistics else form.get(prefix + 'invoice_date') or None,
+        'remark': form.get(prefix + 'remark'),
+    }, auto_commit=False)
+    return batch_no
+
+
+def _select_delivery_plan(contract, transaction, prefix, products, used_ids, previous, row_map=None):
+    code = (request.form.get(prefix + 'contract_product_id') or '').strip()
+    ref = request.form.get(prefix + 'contract_product_ref')
+    if transaction.id in previous['unmatched'] and not code and ref in ('unmatched', '', None):
+        if prefix + 'quantity' in request.form and _delivery_quantity(request.form[prefix + 'quantity']) != transaction.quantity:
+            raise ValueError('请先将这笔发货关联到产品计划行，再修改数量。')
+        return None
+    product = _resolve_contract_product(
+        products, product_ref=ref, product_code=code, product_row_map=row_map,
+        used_ids=used_ids, current_product=transaction.contract_product, delivery=True,
+    )
+    if not product or (code and product.product_code != code):
+        raise ValueError('发货记录与产品计划不匹配，请重新选择计划行。')
+    used_ids.add(product.id)
+    if product.id != transaction.contract_product_id:
+        operator = g.current_user.real_name or g.current_user.username
+        contract.append_remark(
+            f'{operator} 调整发货记录 #{transaction.id} 关联计划行 '
+            f'#{transaction.contract_product_id or "未关联"} → #{product.id}（{product.product_code}）'
+        )
+    transaction.contract_product_id = product.id
+    transaction.product_id = product.product_id
+    transaction.product_code = product.product_code
+    transaction.product_name = product.product_name
+    transaction.product_model = product.product_model
+    transaction.product_type = product.product_type
+    return product
+
+
+def _apply_delivery_rows(contract, previous, *, row_map=None, logistics=False):
+    """Use the same reconciliation for contract and logistics saves, including explicit deletions."""
+    form = request.form
+    plans = ContractProduct.query.filter_by(contract_id=contract.id).order_by(ContractProduct.id).all()
+    existing = {tx.id: tx for tx in contract.transactions}
+    submitted, used_ids = set(), set()
+    batch_no = None
+    for index in range(_to_non_negative_int(form.get('transaction_count'))):
+        prefix = f'transaction_{index}_'
+        tx_id = _to_int(form.get(prefix + 'id'))
+        if tx_id is None:
+            batch_no = _add_delivery_row(
+                contract, prefix, plans, used_ids, batch_no, row_map=row_map, logistics=logistics,
+            )
+            continue
+        if tx_id not in existing or tx_id in submitted:
+            raise StaleEdit('发货明细已变更或重复，请打开最新版核对。')
+        submitted.add(tx_id)
+        tx = existing[tx_id]
+        old_plan_id = tx.contract_product_id
+        plan = _select_delivery_plan(contract, tx, prefix, plans, used_ids, previous, row_map)
+        if prefix + 'quantity' in form:
+            tx.quantity = _delivery_quantity(form[prefix + 'quantity'])
+        handler = form.get(prefix + 'handler', '').strip()
+        if handler:
+            tx.handler = handler
+        if form.get(prefix + 'delivery_date'):
+            tx.delivery_date = _parse_optional_date(form[prefix + 'delivery_date'])
+        if form.get(prefix + 'price'):
+            tx.price_with_tax = _to_float2(form[prefix + 'price'], tx.price_with_tax)
+        elif plan and (old_plan_id != plan.id or prefix + 'price' in form):
+            tx.price_with_tax = _to_float2(plan.price, tx.price_with_tax)
+        if form.get(prefix + 'unit'):
+            tx.unit = form[prefix + 'unit']
+        elif plan and old_plan_id != plan.id and plan.unit:
+            tx.unit = plan.unit
+        if prefix + 'remark' in form:
+            tx.remark = form[prefix + 'remark']
+        if not logistics and prefix + 'invoice_date' in form:
+            tx.invoice_date = _parse_optional_date(form[prefix + 'invoice_date'])
+
+    # Missing fields never delete records. Archived statements retain their snapshots.
+    deleted = {_to_int(raw_id) for raw_id in form.getlist('deleted_transaction_ids')}
+    for tx_id in (existing.keys() & deleted) - submitted:
+        db.session.delete(existing[tx_id])
+    return used_ids
 
 
 def _extract_product_row_payload(prefix: str, form_data) -> dict:
@@ -379,10 +501,11 @@ def _extract_payment_row_payload(prefix: str, form_data, *, existing=None):
     return {
         'payment_amount': payment_amount,
         'invoice_amount': invoice_amount,
-        'payment_date': _parse_optional_date(payment_date_raw),
+        'payment_date': (_parse_optional_date(payment_date_raw)
+                         if existing is None or f'{prefix}date' in form_data else existing.payment_date),
         'invoice_date': invoice_date,
-        'handler': handler,
-        'remark': remark,
+        'handler': handler if existing is None or f'{prefix}handler' in form_data else existing.handler,
+        'remark': remark if existing is None or f'{prefix}remark' in form_data else existing.remark,
         'contract_product_code': contract_product_code,
         'contract_product_ref': contract_product_ref,
     }
@@ -407,6 +530,9 @@ def list_contracts():
     
     # [v1.4] 根据用户角色过滤合同
     user = g.current_user
+    todo = request.args.get('todo', '')
+    if todo != 'delivery_check' and not user.can_view_financial():
+        todo = ''
     department_filter = None
     created_by_filter = None
     
@@ -424,6 +550,7 @@ def list_contracts():
         contract_no=contract_no or None,
         company_name=company_name or None,
         status=status or None,
+        todo=todo,
         delivery_statuses=delivery_statuses or None,
         payment_statuses=payment_statuses or None,
         invoice_statuses=invoice_statuses or None,
@@ -441,6 +568,7 @@ def list_contracts():
                           contract_no=contract_no,
                          company_name=company_name,
                          status=status,
+                           todo=todo,
                          delivery_statuses=delivery_statuses,
                          payment_statuses=payment_statuses,
                          invoice_statuses=invoice_statuses,
@@ -477,7 +605,7 @@ def new_contract():
             }
             actual_received_raw = request.form.get('actual_received_value')
             if actual_received_raw not in (None, ''):
-                contract_data['actual_received_value'] = _to_float2(actual_received_raw)
+                contract_data['actual_received_value'] = _to_float2_or_none(actual_received_raw)
             
             # Read product rows from the dynamic form.
             products_data = []
@@ -487,6 +615,8 @@ def new_contract():
             for i in range(product_count):
                 prefix = f'product_{i}_'
                 product_data = _extract_product_row_payload(prefix, request.form)
+                if product_data['product_code'] and (not isfinite(product_data['quantity']) or product_data['quantity'] <= 0):
+                    raise ValueError(f'产品计划第 {i + 1} 行数量必须大于 0。')
                 if product_data['product_code'] and product_data['quantity'] > 0:
                     existing_product = ProductService.find_product_by_code(
                         product_data['product_code']
@@ -531,42 +661,7 @@ def new_contract():
                 row_index: product.id
                 for row_index, product in zip(product_row_indices, created_contract_products)
             }
-            used_contract_product_ids = set()
-
-            # 添加发货记录（如果有）
-            transaction_count = _to_non_negative_int(request.form.get('transaction_count'), 0)
-            delivery_batch_no = (
-                _build_delivery_batch_no(contract)
-                if transaction_count > 0
-                else None
-            )
-            for i in range(transaction_count):
-                prefix = f'transaction_{i}_'
-                product_code = request.form.get(f'{prefix}contract_product_id')
-                if product_code:
-                    contract_product = _resolve_contract_product(
-                        created_contract_products,
-                        product_ref=request.form.get(f'{prefix}contract_product_ref'),
-                        product_code=product_code,
-                        product_row_map=product_row_map,
-                        used_ids=used_contract_product_ids,
-                    )
-
-                    if contract_product:
-                        used_contract_product_ids.add(contract_product.id)
-                        transaction_data = {
-                            'contract_product_id': contract_product.id,
-                            'quantity': _to_float2(request.form.get(f'{prefix}quantity', 0)),
-                            'unit': request.form.get(f'{prefix}unit'),
-                            'price_with_tax': _to_float2(request.form.get(f'{prefix}price', 0)),
-                            'delivery_batch_no': delivery_batch_no,
-                            'handler': request.form.get(f'{prefix}handler', '').strip(),
-                            'delivery_date': request.form.get(f'{prefix}delivery_date'),
-                            'invoice_date': request.form.get(f'{prefix}invoice_date') or None,
-                            'remark': request.form.get(f'{prefix}remark')
-                        }
-                        if transaction_data['quantity'] > 0:
-                            ContractService.add_transaction(contract.id, transaction_data, auto_commit=False)
+            used_contract_product_ids = _apply_delivery_rows(contract, {}, row_map=product_row_map)
             
             # 添加回款记录（如果有）[v1.3]
             payment_count = _to_non_negative_int(request.form.get('payment_count'), 0)
@@ -671,6 +766,8 @@ def edit_contract(id):
     if not g.current_user.can_edit_contract(contract):
         flash('您没有权限编辑此合同', 'error')
         return redirect(url_for('contract.view_contract', id=id, return_to=return_to))
+    if g.current_user.is_logistics_manager():
+        return redirect(url_for('contract.logistics_edit_contract', id=id, return_to=return_to))
     form = ContractForm(obj=contract)
     transaction_form = ContractTransactionForm()
     
@@ -684,6 +781,7 @@ def edit_contract(id):
         files = ContractAttachments()
         try:
             require_current_version(contract, request.form.get('edit_version'))
+            previous_delivery = delivery_breakdown(contract)
             # [v1.5.2] 导入依赖
             from app.models import PaymentRecord
             from datetime import datetime, timezone, timedelta
@@ -696,7 +794,7 @@ def edit_contract(id):
             }
             actual_received_raw = request.form.get('actual_received_value')
             if actual_received_raw not in (None, ''):
-                contract_data['actual_received_value'] = _to_float2(actual_received_raw)
+                contract_data['actual_received_value'] = _to_float2_or_none(actual_received_raw)
             ContractService.update_contract(id, contract_data, auto_commit=False)
             
             # Handle product plan edits and additions.
@@ -716,6 +814,8 @@ def edit_contract(id):
                 if not product_code:
                     continue
 
+                if not isfinite(product_data['quantity']) or product_data['quantity'] <= 0:
+                    raise ValueError(f'产品计划第 {i + 1} 行数量必须大于 0。')
                 product_id_raw = (request.form.get(f'{prefix}id') or '').strip()
                 product_id = int(product_id_raw) if product_id_raw.isdigit() else None
                 is_existing_contract_row = product_id in existing_product_ids
@@ -774,157 +874,9 @@ def edit_contract(id):
                 if not ContractService.delete_contract_product(cp_id, auto_commit=False):
                     raise ValueError('该产品仍有发货记录，不能直接删除。')
             
-            # 处理发货记录 - 包括更新、新增和删除
-            transaction_count = _to_non_negative_int(request.form.get('transaction_count'), 0)
-            existing_transaction_ids = {
-                t.id for t in Transaction.query.filter_by(contract_id=id).all()
-            }
-            submitted_transaction_ids = set()
-            used_contract_product_ids = set()
-            delivery_batch_no = None
-            deleted_transaction_ids = set()
-            for raw_id in request.form.getlist('deleted_transaction_ids'):
-                trans_id = _to_int(raw_id)
-                if trans_id in existing_transaction_ids:
-                    deleted_transaction_ids.add(trans_id)
-            
-            for i in range(transaction_count):
-                prefix = f'transaction_{i}_'
-                trans_id = _to_int(request.form.get(f'{prefix}id'))  # 如果有id则是已有记录
-                product_code = request.form.get(f'{prefix}contract_product_id')
-                
-                if trans_id is not None and trans_id in existing_transaction_ids:
-                    submitted_transaction_ids.add(trans_id)
-                    # [v1.4] 更新已有发货记录
-                    if trans_id in existing_transaction_ids:
-                        transaction = Transaction.query.filter_by(
-                            id=trans_id,
-                            contract_id=id
-                        ).first()
-                        if transaction:
-                            selected_product_code = (request.form.get(f'{prefix}contract_product_id') or '').strip()
-                            contract_products = ContractProduct.query.filter_by(
-                                contract_id=id
-                            ).order_by(ContractProduct.id.asc()).all()
-                            selected_contract_product = _resolve_contract_product(
-                                contract_products,
-                                product_ref=request.form.get(f'{prefix}contract_product_ref'),
-                                product_code=selected_product_code,
-                                product_row_map=product_row_map,
-                                used_ids=used_contract_product_ids,
-                                current_product=transaction.contract_product,
-                            )
-                            if selected_contract_product:
-                                used_contract_product_ids.add(selected_contract_product.id)
-                                # 同步产品计划关联及冗余字段，避免“前端显示已变更但保存后回滚”
-                                transaction.contract_product_id = selected_contract_product.id
-                                transaction.product_id = selected_contract_product.product_id
-                                transaction.product_code = selected_contract_product.product_code
-                                transaction.product_name = selected_contract_product.product_name
-                                transaction.product_model = selected_contract_product.product_model
-                                transaction.product_type = selected_contract_product.product_type
-                            elif selected_product_code:
-                                current_app.logger.warning(
-                                    f"[v1.5.3] Transaction update product not found: "
-                                    f"contract_id={id}, product_code={selected_product_code}"
-                                )
-
-                            # 更新可编辑字段
-                            quantity = request.form.get(f'{prefix}quantity')
-                            if quantity is not None:
-                                transaction.quantity = _to_float2(quantity, transaction.quantity)
-                            
-                            handler = request.form.get(f'{prefix}handler')
-                            if handler is not None:
-                                transaction.handler = handler.strip()
-                            
-                            delivery_date = request.form.get(f'{prefix}delivery_date')
-                            if delivery_date:
-                                transaction.delivery_date = datetime.strptime(delivery_date, '%Y-%m-%d').date()
-                            
-                            # 更新其他可选字段
-                            price = request.form.get(f'{prefix}price')
-                            if price not in (None, ''):
-                                transaction.price_with_tax = _to_float2(price, transaction.price_with_tax)
-                            elif selected_contract_product and selected_contract_product.price is not None:
-                                transaction.price_with_tax = _to_float2(
-                                    selected_contract_product.price,
-                                    transaction.price_with_tax
-                                )
-                            
-                            unit = request.form.get(f'{prefix}unit')
-                            if unit:
-                                transaction.unit = unit
-                            elif selected_contract_product and selected_contract_product.unit:
-                                transaction.unit = selected_contract_product.unit
-                            
-                            remark = request.form.get(f'{prefix}remark')
-                            if remark is not None:
-                                transaction.remark = remark
-                            
-                            # [v1.5.2] 恢复 invoice_date 处理
-                            invoice_date = request.form.get(f'{prefix}invoice_date')
-                            if invoice_date is not None:
-                                transaction.invoice_date = (
-                                    datetime.strptime(invoice_date, '%Y-%m-%d').date()
-                                    if invoice_date
-                                    else None
-                                )
-                        continue
-
-                if product_code:
-                    contract_products = ContractProduct.query.filter_by(
-                        contract_id=id
-                    ).order_by(ContractProduct.id.asc()).all()
-                    contract_product = _resolve_contract_product(
-                        contract_products,
-                        product_ref=request.form.get(f'{prefix}contract_product_ref'),
-                        product_code=product_code,
-                        product_row_map=product_row_map,
-                        used_ids=used_contract_product_ids,
-                    )
-
-                    # [v1.5.2] 调试日志
-                    current_app.logger.info(f"[v1.5.2] Looking for ContractProduct: contract_id={id}, product_code={product_code}, found={contract_product is not None}")
-
-                    if contract_product:
-                        used_contract_product_ids.add(contract_product.id)
-                        transaction_data = {
-                            'contract_product_id': contract_product.id,
-                            'quantity': _to_float2(request.form.get(f'{prefix}quantity', 0)),
-                            'unit': request.form.get(f'{prefix}unit'),
-                            'price_with_tax': _to_float2(request.form.get(f'{prefix}price', 0)),
-                            'delivery_batch_no': delivery_batch_no,
-                            'handler': request.form.get(f'{prefix}handler', '').strip(),
-                            'delivery_date': request.form.get(f'{prefix}delivery_date'),
-                            'invoice_date': request.form.get(f'{prefix}invoice_date') or None,
-                            'remark': request.form.get(f'{prefix}remark')
-                        }
-                        # [v1.5.2] 添加调试和错误处理
-                        current_app.logger.info(f"[v1.5.2] Creating transaction: {transaction_data}")
-                        if transaction_data['quantity'] > 0:
-                            try:
-                                if delivery_batch_no is None:
-                                    delivery_batch_no = _build_delivery_batch_no(contract)
-                                    transaction_data['delivery_batch_no'] = delivery_batch_no
-                                trans = ContractService.add_transaction(id, transaction_data, is_new=True, auto_commit=False)
-                                current_app.logger.info(f"[v1.5.2] Transaction created: id={trans.id}")
-                            except Exception as e:
-                                current_app.logger.error(f"[v1.5.2] Error adding trans: {e}")
-                                raise
-                    else:
-                        current_app.logger.error(f"[v1.5.2] ContractProduct not found: contract_id={id}, product_code={product_code}")
-            
-            # 删除未被提交的发货记录（已在页面上删除的）
-            # 仅删除“提交前已存在”的记录，避免误删本次新增记录
-            for trans in Transaction.query.filter_by(contract_id=id).all():
-                if (
-                    trans.id in deleted_transaction_ids
-                    and trans.id in existing_transaction_ids
-                    and trans.id not in submitted_transaction_ids
-                ):
-                    # Only the source link is removed. Archived statement lines stay intact.
-                    db.session.delete(trans)
+            used_contract_product_ids = _apply_delivery_rows(
+                contract, previous_delivery, row_map=product_row_map,
+            )
             
             # 处理回款记录 - 包括更新、新增和删除 [v1.3]
             payment_count = _to_non_negative_int(request.form.get('payment_count'), 0)
@@ -936,6 +888,8 @@ def edit_contract(id):
                 payment_id = _to_int(request.form.get(f'{prefix}id'))
                 
                 if payment_id is not None:
+                    if payment_id not in existing_payment_ids or payment_id in submitted_payment_ids:
+                        raise StaleEdit('回款与开票记录已变更或重复，请打开最新版核对。')
                     submitted_payment_ids.add(payment_id)
                     # [v1.4] 更新已有回款记录
                     if payment_id in existing_payment_ids:
@@ -1009,7 +963,8 @@ def edit_contract(id):
                 contract.manager = manager
             if department and manager:
                 contract.owner = f"{department} - {manager}"
-            return _finish_save(contract, files, '合同更新成功！', return_to=return_to)
+            return _finish_save(contract, files, '合同更新成功！', return_to=return_to,
+                                previous_delivery=previous_delivery)
         except Exception as error:
             failure = _save_failed(files, error)
             if failure:
@@ -1079,168 +1034,12 @@ def logistics_edit_contract(id):
         files = ContractAttachments()
         try:
             require_current_version(contract, request.form.get('edit_version'))
-            # 处理发货记录
-            transaction_count = _to_non_negative_int(request.form.get('transaction_count'), 0)
-            existing_transaction_ids = {
-                t.id for t in Transaction.query.filter_by(contract_id=contract.id).all()
-            }
-            submitted_transaction_ids = set()
-            used_contract_product_ids = set()
-            delivery_batch_no = None
-            deleted_transaction_ids = set()
-            for raw_id in request.form.getlist('deleted_transaction_ids'):
-                trans_id = _to_int(raw_id)
-                if trans_id in existing_transaction_ids:
-                    deleted_transaction_ids.add(trans_id)
-            
-            for i in range(transaction_count):
-                prefix = f'transaction_{i}_'
-                trans_id = _to_int(request.form.get(f'{prefix}id'))
-                product_code = request.form.get(f'{prefix}contract_product_id')
-                
-                if trans_id is not None and trans_id in existing_transaction_ids:
-                    # [v1.4] 更新已有发货记录
-                    submitted_transaction_ids.add(trans_id)
-                    transaction = Transaction.query.filter_by(
-                        id=trans_id,
-                        contract_id=contract.id
-                    ).first()
-                    if transaction:
-                        selected_product_code = (product_code or '').strip()
-                        contract_products = ContractProduct.query.filter_by(
-                            contract_id=contract.id
-                        ).order_by(ContractProduct.id.asc()).all()
-                        selected_contract_product = _resolve_contract_product(
-                            contract_products,
-                            product_ref=request.form.get(f'{prefix}contract_product_ref'),
-                            product_code=selected_product_code,
-                            used_ids=used_contract_product_ids,
-                            current_product=transaction.contract_product,
-                        )
-                        if selected_contract_product:
-                            used_contract_product_ids.add(selected_contract_product.id)
-                            # 同步产品计划关联及冗余字段，避免保存后产品信息未更新
-                            transaction.contract_product_id = selected_contract_product.id
-                            transaction.product_id = selected_contract_product.product_id
-                            transaction.product_code = selected_contract_product.product_code
-                            transaction.product_name = selected_contract_product.product_name
-                            transaction.product_model = selected_contract_product.product_model
-                            transaction.product_type = selected_contract_product.product_type
-                        elif selected_product_code:
-                            current_app.logger.warning(
-                                f"[v1.5.3] Logistics update product not found: "
-                                f"contract_id={contract.id}, product_code={selected_product_code}"
-                            )
-
-                        # 更新可编辑字段
-                        quantity = _to_float2(request.form.get(f'{prefix}quantity', 0))
-                        handler = request.form.get(f'{prefix}handler', '').strip()
-                        delivery_date_str = request.form.get(f'{prefix}delivery_date')
-                        
-                        if quantity > 0:
-                            transaction.quantity = quantity
-                        if handler:
-                            transaction.handler = handler
-                        if delivery_date_str:
-                            from datetime import datetime
-                            transaction.delivery_date = datetime.strptime(delivery_date_str, '%Y-%m-%d').date()
-                        
-                        # 更新其他可选字段
-                        price = request.form.get(f'{prefix}price')
-                        if price not in (None, ''):
-                            transaction.price_with_tax = _to_float2(price, transaction.price_with_tax)
-                        elif selected_contract_product and selected_contract_product.price is not None:
-                            transaction.price_with_tax = _to_float2(
-                                selected_contract_product.price,
-                                transaction.price_with_tax
-                            )
-                        
-                        unit = request.form.get(f'{prefix}unit')
-                        if unit:
-                            transaction.unit = unit
-                        elif selected_contract_product and selected_contract_product.unit:
-                            transaction.unit = selected_contract_product.unit
-                        
-                        remark = request.form.get(f'{prefix}remark')
-                        if remark is not None:
-                            transaction.remark = remark
-
-                        invoice_date = request.form.get(f'{prefix}invoice_date')
-                        if invoice_date is not None:
-                            from datetime import datetime
-                            transaction.invoice_date = (
-                                datetime.strptime(invoice_date, '%Y-%m-%d').date()
-                                if invoice_date
-                                else None
-                            )
-                    continue
-
-                # 新增发货记录
-                if product_code:
-                    contract_products = ContractProduct.query.filter_by(
-                        contract_id=contract.id
-                    ).order_by(ContractProduct.id.asc()).all()
-                    contract_product = _resolve_contract_product(
-                        contract_products,
-                        product_ref=request.form.get(f'{prefix}contract_product_ref'),
-                        product_code=product_code,
-                        used_ids=used_contract_product_ids,
-                    )
-
-                    if contract_product:
-                        used_contract_product_ids.add(contract_product.id)
-                        quantity = _to_float2(request.form.get(f'{prefix}quantity', 0))
-                        handler = request.form.get(f'{prefix}handler', '').strip()
-                        delivery_date_str = request.form.get(f'{prefix}delivery_date')
-                        
-                        if quantity > 0 and handler and delivery_date_str:
-                            from datetime import datetime
-
-                            if delivery_batch_no is None:
-                                delivery_batch_no = _build_delivery_batch_no(contract)
-
-                            delivery_date = datetime.strptime(delivery_date_str, '%Y-%m-%d').date()
-                            
-                            transaction = Transaction(
-                                contract_id=contract.id,
-                                contract_product_id=contract_product.id,
-                                company_name=contract.company_name,
-                                product_id=contract_product.product_id,
-                                product_code=contract_product.product_code,
-                                product_name=contract_product.product_name,
-                                product_model=contract_product.product_model,
-                                product_type=contract_product.product_type,
-                                quantity=quantity,
-                                unit=request.form.get(f'{prefix}unit') or contract_product.unit or '个',
-                                price_with_tax=_to_float2(request.form.get(f'{prefix}price', 0)),
-                                handler=handler,
-                                delivery_date=delivery_date,
-                                delivery_batch_no=delivery_batch_no,
-                                invoice_date=(
-                                    datetime.strptime(
-                                        request.form.get(f'{prefix}invoice_date'),
-                                        '%Y-%m-%d',
-                                    ).date()
-                                    if request.form.get(f'{prefix}invoice_date')
-                                    else None
-                                ),
-                                remark=request.form.get(f'{prefix}remark')
-                            )
-                            db.session.add(transaction)
-            
-            # 删除未提交的发货记录
-            # 仅删除“提交前已存在”的记录，避免误删本次新增记录
-            for trans in Transaction.query.filter_by(contract_id=contract.id).all():
-                if (
-                    trans.id in deleted_transaction_ids
-                    and trans.id in existing_transaction_ids
-                    and trans.id not in submitted_transaction_ids
-                ):
-                    db.session.delete(trans)
+            previous_delivery = delivery_breakdown(contract)
+            _apply_delivery_rows(contract, previous_delivery, logistics=True)
             
             contract.append_remark(f"物流经理 [{g.current_user.real_name or g.current_user.username}] 更新了发货记录")
             return _finish_save(contract, files, '发货记录和附件保存成功！',
-                                return_to=return_to, logistics=True)
+                                return_to=return_to, logistics=True, previous_delivery=previous_delivery)
         except Exception as error:
             failure = _save_failed(files, error)
             if failure:
@@ -1366,6 +1165,14 @@ def api_get_stats(id):
         return jsonify({'success': False, 'error': 'forbidden'}), 403
     
     stats = ContractService.get_statistics(id)
+    if not g.current_user.can_view_financial():
+        stats = {key: stats[key] for key in (
+            'products', 'total_planned_qty', 'total_delivered_qty', 'total_remaining_qty',
+            'delivery_status', 'unmatched', 'invalid', 'excess', 'is_completed', 'contract_status',
+        )}
+        stats['products'] = [{k: v for k, v in row.items() if not k.endswith('_value')}
+                             for row in stats['products']]
+        stats['follow_ups'] = [label for label in contract.follow_ups if label == '发货待核对']
     return jsonify(stats)
 
 
@@ -1377,10 +1184,14 @@ def api_check_completion(id):
     if not g.current_user.can_view_contract(contract):
         return jsonify({'success': False, 'error': 'forbidden'}), 403
     
-    is_completed = ContractService.check_completion(id)
+    financial = g.current_user.can_view_financial()
     return jsonify({
-        'is_completed': is_completed,
-        'status': contract.status if contract else 'unknown'
+        'is_completed': contract.status == 'completed',
+        'status': contract.status,
+        'delivery_status': contract.delivery_status,
+        'payment_status': contract.payment_status if financial else None,
+        'invoice_status': contract.get_invoice_summary()['status'] if financial else None,
+        'follow_ups': [label for label in contract.follow_ups if financial or label == '发货待核对'],
     })
 
 
@@ -1392,18 +1203,20 @@ def api_get_contract_products(contract_id):
     if not g.current_user.can_view_contract(contract):
         return jsonify({'success': False, 'error': 'forbidden'}), 403
     
+    plans = delivery_breakdown(contract)['products']
     products = [
         {
             'id': cp.id,
             'product_code': cp.product_code,
             'product_name': cp.product_name,
             'planned_qty': cp.quantity,
-            'delivered_qty': cp.get_delivered_quantity(),
-            'remaining_qty': cp.get_remaining_quantity(),
+            'delivered_qty': row['delivered_qty'],
+            'remaining_qty': row['remaining_qty'],
+            'excess_qty': row['excess_qty'],
             'unit': cp.unit,
             'price': cp.price
         }
-        for cp in contract.contract_products
+        for cp, row in zip(contract.contract_products, plans)
     ]
     return jsonify({'products': products})
 

@@ -3,9 +3,11 @@
 {% block title %}合同详情 - {{ contract.contract_no }}{% endblock %}
 
 {% block content %}
-<div class="d-flex justify-content-between align-items-center mb-4">
-    <h1><i class="bi bi-file-earmark-text"></i> {{ contract.contract_no }}</h1>
+<div class="d-flex flex-wrap gap-2 justify-content-between align-items-center mb-4">
+    <h1 class="text-break"><i class="bi bi-file-earmark-text"></i> {{ contract.contract_no }}</h1>
     <div class="d-flex gap-2 flex-wrap justify-content-end">
+        {% set contract_info = contract.get_status_display() %}
+        <span class="badge {{ contract_info.badge }} fs-6" title="合同状态">{{ contract_info.text }}</span>
         {% set delivery_info = contract.get_delivery_status_display() %}
         {% set payment_info = contract.get_payment_status_display() %}
         {% set invoice_info = contract.get_invoice_status_display() %}
@@ -20,6 +22,9 @@
         <span class="badge {{ invoice_info.badge }} fs-6">
             <i class="bi bi-receipt"></i> {{ invoice_info.text }}
         </span>
+        {% for label in stats.follow_ups if label == '发货待核对' or current_user.can_view_financial() %}
+        <span class="badge bg-warning text-dark fs-6"><i class="bi bi-exclamation-circle"></i> {{ label }}</span>
+        {% endfor %}
     </div>
 </div>
 
@@ -78,7 +83,9 @@
             </div>
             <div class="col-md-3">
                 <p><strong>发货记录：</strong>{{ contract.transactions|length }} 条</p>
-                <p><strong>回款记录：</strong>{{ contract.payment_records|length }} 条</p>
+                {% if current_user.can_view_financial() %}
+                <p><strong>回款与开票记录：</strong>{{ contract.payment_records|length }} 条</p>
+                {% endif %}
             </div>
             <div class="col-md-3">
                 <p><strong>创建时间：</strong>{{ contract.created_at.strftime('%Y-%m-%d %H:%M') }}</p>
@@ -89,7 +96,7 @@
         <hr>
         <div class="row contract-financial-grid">
             <div class="col-12 col-lg-4 finance-item">
-                <p class="finance-item"><strong>实收金额（合同总价）：</strong><span class="text-success">{{ stats.target_receivable_value|format_money }}</span></p>
+                <p class="finance-item"><strong>约定应收金额：</strong><span class="text-success">{{ stats.target_receivable_value|format_money }}</span></p>
             </div>
             <div class="col-12 col-lg-8">
                 <div class="row row-cols-1 row-cols-md-3 g-3">
@@ -100,30 +107,46 @@
                         <p class="finance-item"><strong>折扣金额：</strong><span class="text-warning">{{ stats.discount_value|format_money }}</span></p>
                     </div>
                     <div class="col finance-item">
-                        <p class="finance-item"><strong>已回款：</strong><span class="text-primary">{{ stats.total_paid_value|format_money }}</span></p>
+                        <p class="finance-item"><strong>已回款金额：</strong><span class="text-primary">{{ stats.total_paid_value|format_money }}</span></p>
                     </div>
                 </div>
             </div>
         </div>
+        {% if contract.payment_waived %}
+        <p class="mt-2 mb-0 text-break"><strong>不需要回款的原因</strong>　{{ contract.payment_waiver_reason or '未记录' }}</p>
+        {% endif %}
+        {% if contract.invoice_waived %}
+        <p class="mt-2 mb-0 text-break"><strong>不需要开票的原因</strong>　{{ contract.invoice_waiver_reason or '未记录' }}</p>
+        {% endif %}
         {% endif %}
     </div>
 </div>
 
+{% set plan_lines = {} %}
 <div class="card mb-4">
     <div class="card-header bg-success text-white">
         <h5 class="mb-0"><i class="bi bi-box-seam"></i> 发货产品计划</h5>
     </div>
-    <div class="card-body p-0">
+    {% if stats.excess or stats.unmatched or stats.invalid %}
+    <div class="alert alert-warning alert-permanent mb-0">
+        <strong>发货待核对</strong>　每笔发货按对应计划行统计，各行超发和欠发分开计算。
+        {% if stats.unmatched %}有 {{ stats.unmatched|length }} 笔发货未关联到匹配的计划行。{% endif %}
+        {% if stats.invalid %}有 {{ stats.invalid|length }} 笔发货数量异常。{% endif %}
+        {% if stats.unmatched or stats.invalid %}这些记录已在发货记录中标出，未计入计划行。{% endif %}
+    </div>
+    {% endif %}
+    <div class="card-body p-0 table-responsive">
         <table class="table table-hover mb-0">
             <thead>
                 <tr>
+                    <th>计划行</th>
                     <th>产品编码</th>
                     <th>产品名称</th>
                     <th>型号</th>
-                    <th class="text-center">数量</th>
+                    <th class="text-center">计划数量</th>
                     <th class="text-center">单位</th>
                     <th class="text-center">已发数量</th>
-                    <th class="text-center">未发数量</th>
+                    <th class="text-center">逐行核对</th>
                     {% if current_user.can_view_financial() %}
                     <th class="text-end">计划货值</th>
                     <th class="text-end">已发货值</th>
@@ -132,24 +155,35 @@
             </thead>
             <tbody>
                 {% for cp in contract.contract_products %}
-                <tr>
+                {% set row = stats.products[loop.index0] %}
+                {% set _ = plan_lines.update({row.product_id: row.line}) %}
+                <tr id="delivery-plan-{{ row.line }}">
+                    <td>{{ row.line }}</td>
                     <td><code>{{ cp.product_code }}</code></td>
                     <td>{{ cp.product_name or '-' }}</td>
                     <td>{{ cp.product_model or '-' }}</td>
                     <td class="text-center">{{ '%.2f'|format(cp.quantity or 0) }}</td>
                     <td class="text-center">{{ cp.unit or '个' }}</td>
-                    <td class="text-center">{{ '%.2f'|format(cp.get_delivered_quantity() or 0) }}</td>
-                    <td class="text-center {% if cp.get_remaining_quantity() == 0 %}text-success{% else %}text-warning{% endif %}">
-                        {{ '%.2f'|format(cp.get_remaining_quantity() or 0) }}
+                    <td class="text-center">{{ '%.2f'|format(row.delivered_qty) }}</td>
+                    <td class="text-center text-nowrap">
+                        {% if row.excess_qty %}
+                        <span class="badge bg-danger">超发 {{ '%.2f'|format(row.excess_qty) }}</span>
+                        {% elif row.remaining_qty %}
+                        <span class="badge bg-warning text-dark">欠发 {{ '%.2f'|format(row.remaining_qty) }}</span>
+                        {% elif row.planned_qty <= 0 %}
+                        <span class="badge bg-danger">计划数量异常</span>
+                        {% else %}
+                        <span class="text-success">已发齐</span>
+                        {% endif %}
                     </td>
                     {% if current_user.can_view_financial() %}
                     <td class="text-end">{{ cp.total|format_money }}</td>
-                    <td class="text-end">{{ cp.get_delivered_value()|format_money }}</td>
+                    <td class="text-end">{{ row.delivered_value|format_money }}</td>
                     {% endif %}
                 </tr>
                 {% if cp.remark %}
                 <tr class="table-light">
-                    <td colspan="9" class="py-1">
+                    <td colspan="{{ 10 if current_user.can_view_financial() else 8 }}" class="py-1">
                         <small class="text-muted"><i class="bi bi-chat-left-text"></i> 备注：{{ cp.remark }}</small>
                     </td>
                 </tr>
@@ -176,12 +210,13 @@
         </div>
         {% endif %}
     </div>
-    <div class="card-body p-0">
+    <div class="card-body p-0 table-responsive">
         {% if contract.transactions %}
         <table class="table table-hover mb-0">
             <thead>
                 <tr>
                     <th>发货日期</th>
+                    <th>计划行</th>
                     <th>产品编码</th>
                     <th>产品名称</th>
                     <th>型号</th>
@@ -199,6 +234,16 @@
                 {% for trans in contract.transactions %}
                 <tr>
                     <td>{{ trans.delivery_date|format_date }}</td>
+                    <td class="text-nowrap">
+                        {% if trans.id in stats.invalid %}
+                        <span class="badge bg-danger">数量异常</span>
+                        {% elif trans.id in stats.unmatched %}
+                        <span class="badge bg-danger">未关联</span>
+                        {% else %}
+                        {% set line = plan_lines[trans.contract_product_id] %}
+                        <a href="#delivery-plan-{{ line }}">第 {{ line }} 行</a>
+                        {% endif %}
+                    </td>
                     <td><code>{{ trans.product_code }}</code></td>
                     <td>{{ trans.product_name or '-' }}</td>
                     <td>{{ trans.product_model or '-' }}</td>
@@ -225,9 +270,9 @@
 {% if current_user.can_view_financial() %}
 <div class="card mb-4">
     <div class="card-header bg-warning text-dark">
-        <h5 class="mb-0"><i class="bi bi-cash"></i> 回款记录</h5>
+        <h5 class="mb-0"><i class="bi bi-cash"></i> 回款与开票记录</h5>
     </div>
-    <div class="card-body p-0">
+    <div class="card-body p-0 table-responsive">
         {% if contract.payment_records %}
         <table class="table table-hover mb-0">
             <thead>
@@ -248,7 +293,7 @@
                     <td>
                         {% if payment.status_flags %}
                             {% for flag in payment.status_flags %}
-                            <span class="badge bg-light text-dark border">{{ flag }}</span>
+                            <span class="badge text-dark {{ 'bg-warning' if '待' in flag else 'bg-light border' }}">{{ flag }}</span>
                             {% endfor %}
                         {% else %}
                         <span class="text-muted">-</span>
@@ -291,7 +336,7 @@
         </table>
         {% else %}
         <div class="text-center py-4 text-muted">
-            <p>暂无回款记录</p>
+            <p>暂无回款与开票记录</p>
         </div>
         {% endif %}
     </div>
@@ -385,19 +430,25 @@
     </div>
     <div class="card-body">
         <h6 class="text-muted mb-3"><i class="bi bi-box-seam"></i> 发货情况</h6>
-        <div class="row mb-4">
-            <div class="col-md-4 text-center">
+        <div class="row row-cols-2 row-cols-md-4 mb-4">
+            <div class="col text-center">
                 <h6>计划总数量</h6>
                 <p class="fs-4">{{ '%.2f'|format(stats.total_planned_qty or 0) }}</p>
             </div>
-            <div class="col-md-4 text-center">
-                <h6>已发货数量</h6>
+            <div class="col text-center">
+                <h6>发货记录总数量</h6>
                 <p class="fs-4 text-success">{{ '%.2f'|format(stats.total_delivered_qty or 0) }}</p>
             </div>
-            <div class="col-md-4 text-center">
-                <h6>未发货数量</h6>
+            <div class="col text-center">
+                <h6>各行欠发合计</h6>
                 <p class="fs-4 {% if stats.total_remaining_qty == 0 %}text-success{% else %}text-warning{% endif %}">
                     {{ '%.2f'|format(stats.total_remaining_qty or 0) }}
+                </p>
+            </div>
+            <div class="col text-center">
+                <h6>各行超发合计</h6>
+                <p class="fs-4 {% if stats.excess %}text-danger{% else %}text-success{% endif %}">
+                    {{ '%.2f'|format(stats.products|sum(attribute='excess_qty')) }}
                 </p>
             </div>
         </div>
@@ -406,7 +457,7 @@
         <h6 class="text-muted mb-3"><i class="bi bi-cash"></i> 回款情况</h6>
         <div class="row row-cols-1 row-cols-md-5 g-2">
             <div class="col text-center">
-                <h6>实收金额（合同总价）</h6>
+                <h6>约定应收金额</h6>
                 <p class="fs-4 text-info">{{ stats.target_receivable_value|format_money }}</p>
             </div>
             <div class="col text-center">

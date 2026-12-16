@@ -207,8 +207,8 @@ def test_invoice_status_uses_legacy_transaction_amount_when_needed(app, base_dat
         assert contract.get_invoice_status_display()["text"] == "部分开票"
 
 
-def test_zero_payment_and_invoice_record_marks_contract_as_not_required(app, base_data):
-    """A 0/0 payment record explicitly marks giveaway contracts as no payment/invoice required."""
+def test_zero_payment_and_invoice_record_does_not_waive_obligations(app, base_data):
+    """Only explicit contract-level choices can waive payments or invoicing."""
     from app.models import Contract
 
     with app.app_context():
@@ -228,7 +228,7 @@ def test_zero_payment_and_invoice_record_marks_contract_as_not_required(app, bas
             },
         )
         contract = Contract.query.get(contract_id)
-        assert contract.payment_status == "completed"
-        assert contract.get_payment_status_display()["text"] == "不需要回款"
-        assert contract.get_invoice_status_display()["text"] == "不需要开票"
-        assert contract.payment_records[0].status_flags == ["不需要回款/开票"]
+        assert contract.payment_status == "pending"
+        assert contract.get_payment_status_display()["text"] == "未回款"
+        assert contract.get_invoice_status_display()["text"] == "未开票"
+        assert contract.payment_records[0].status_flags == ["零金额记录"]

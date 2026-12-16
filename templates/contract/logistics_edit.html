@@ -52,43 +52,6 @@
     </div>
 </div>
 
-<!-- 发货产品计划（只读展示） -->
-<div class="card mb-4">
-    <div class="card-header bg-success text-white">
-        <h5 class="mb-0"><i class="bi bi-box-seam"></i> 发货产品计划（只读）</h5>
-    </div>
-    <div class="card-body p-0">
-        <table class="table table-hover mb-0">
-            <thead class="table-light">
-                <tr>
-                    <th>产品编码</th>
-                    <th>产品名称</th>
-                    <th>型号</th>
-                    <th class="text-center">计划数量</th>
-                    <th class="text-center">已发数量</th>
-                    <th class="text-center">未发数量</th>
-                    <th class="text-end">计划货值</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for cp in contract.contract_products %}
-                <tr>
-                    <td><code>{{ cp.product_code }}</code></td>
-                    <td>{{ cp.product_name or '-' }}</td>
-                    <td>{{ cp.product_model or '-' }}</td>
-                    <td class="text-center">{{ '%.2f'|format(cp.quantity or 0) }}</td>
-                    <td class="text-center">{{ '%.2f'|format(cp.get_delivered_quantity() or 0) }}</td>
-                    <td class="text-center {% if cp.get_remaining_quantity() == 0 %}text-success{% else %}text-warning{% endif %}">
-                        {{ '%.2f'|format(cp.get_remaining_quantity() or 0) }}
-                    </td>
-                    <td class="text-end">***</td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
-    </div>
-</div>
-
 <form method="POST" action="{{ url_for('contract.logistics_edit_contract', id=contract.id, return_to=return_to|default(url_for('contract.list_contracts'))) }}" id="logisticsForm" enctype="multipart/form-data">
     {% include 'contract/_save_controls.html' %}
     <!-- 发货记录（可编辑） -->
@@ -105,6 +68,7 @@
             </div>
         </div>
         <div class="card-body">
+            {% include 'contract/_delivery_progress.html' %}
             <div id="transactions-container">
                 <!-- 发货记录行将通过JS动态添加 -->
             </div>
@@ -115,7 +79,7 @@
     <!-- 回款记录（只读展示） -->
     <div class="card mb-4">
         <div class="card-header bg-warning text-dark">
-            <h5 class="mb-0"><i class="bi bi-cash"></i> 回款记录（只读）</h5>
+            <h5 class="mb-0"><i class="bi bi-cash"></i> 回款与开票记录（只读）</h5>
         </div>
         <div class="card-body p-0">
             {% if contract.payment_records %}
@@ -124,6 +88,7 @@
                     <tr>
                         <th>回款日期</th>
                         <th class="text-end">回款金额</th>
+                    <th>开票日期</th>
                         <th>经手人</th>
                         <th>备注</th>
                     </tr>
@@ -131,8 +96,9 @@
                 <tbody>
                     {% for payment in contract.payment_records %}
                     <tr>
-                        <td>{{ payment.payment_date|format_date }}</td>
-                        <td class="text-end">***</td>
+                    <td>{% if payment.has_payment and not payment.payment_date %}<span class="badge text-bg-warning">回款日期待补</span>{% else %}{{ payment.payment_date|format_date }}{% endif %}</td>
+                    <td class="text-end">***</td>
+                    <td>{% if payment.has_invoice and not payment.invoice_date %}<span class="badge text-bg-warning">开票日期待补</span>{% else %}{{ payment.invoice_date|format_date }}{% endif %}</td>
                         <td>{{ payment.handler or '-' }}</td>
                         <td><small class="text-muted">{{ payment.remark or '-' }}</small></td>
                     </tr>
@@ -212,7 +178,7 @@
 <template id="transaction-row-template">
     <div class="transaction-row border rounded p-3 mb-3" data-index="{index}">
         <div class="d-flex justify-content-between mb-2">
-            <strong>发货记录 #{index}</strong>
+            <strong>发货记录 #{line}</strong>
             <div>
                 <button type="button" class="btn btn-sm btn-outline-secondary" onclick="toggleTransactionRow(this)">
                     <i class="bi bi-chevron-up"></i>
@@ -241,7 +207,7 @@
                 <div class="col-md-1">
                     <label class="form-label">数量 *</label>
                     <input type="number" class="form-control trans-qty" name="transaction_{index}_quantity" 
-                           step="0.01" min="0" inputmode="decimal" required>
+                           step="0.01" min="0.01" inputmode="decimal" required>
                 </div>
                 <div class="col-md-1">
                     <label class="form-label">单位</label>
@@ -255,8 +221,8 @@
                     <input type="date" class="form-control" name="transaction_{index}_delivery_date" required>
                 </div>
                 <div class="col-md-3">
-                    <label class="form-label">开票日期</label>
-                    <input type="date" class="form-control" name="transaction_{index}_invoice_date">
+                    <label class="form-label">发货记录开票日期（只读）</label>
+                    <input type="date" class="form-control" name="transaction_{index}_invoice_date" readonly>
                 </div>
                 <div class="col-md-3">
                     <label class="form-label">经手人 *</label>
@@ -319,66 +285,11 @@ function getTodayIsoDate() {
     return new Date().toISOString().split('T')[0];
 }
 
-function getCurrentTransactionTotalsByProduct() {
-    const totals = new Map();
-    document.querySelectorAll('.transaction-row').forEach(row => {
-        const select = row.querySelector('[name^="transaction_"][name$="_contract_product_id"]');
-        const option = select?.selectedOptions[0];
-        const code = select?.value?.trim();
-        const productRef = row.querySelector('.trans-product-ref')?.value?.trim()
-            || (option?.dataset.productId ? `cp:${option.dataset.productId}` : '')
-            || (code ? `code:${code}` : '');
-        if (!productRef) {
-            return;
-        }
-        const qty = round2(row.querySelector('.trans-qty')?.value || 0);
-        totals.set(productRef, round2((totals.get(productRef) || 0) + qty));
-    });
-    return totals;
+function getCurrentProductPlans() {
+    return contractProducts.map((p, i) => ({
+        ...p, key: p.id, line: i + 1, ref: 'cp:' + p.id,
+    }));
 }
-
-function fillAllTransactions() {
-    if (contractProducts.length === 0) {
-        alert('当前没有可用的产品计划。');
-        return;
-    }
-
-    const deliveredMap = getCurrentTransactionTotalsByProduct();
-    const today = getTodayIsoDate();
-    let createdCount = 0;
-
-    contractProducts.forEach(product => {
-        const plannedQty = round2(product.quantity || 0);
-        const deliveredQty = round2(
-            deliveredMap.get(`cp:${product.id}`)
-            || deliveredMap.get(`code:${product.code}`)
-            || 0
-        );
-        const remainingQty = round2(plannedQty - deliveredQty);
-        if (remainingQty <= 0) {
-            return;
-        }
-
-        addTransactionRowWithData({
-            product_code: product.code,
-            quantity: remainingQty,
-            unit: product.unit || '',
-            price_with_tax: round2(product.price || 0),
-            handler: currentUserDisplayName,
-            delivery_date: today,
-            remark: '',
-            contract_product_id: product.id,
-            product_ref: `cp:${product.id}`,
-        });
-        createdCount += 1;
-    });
-
-    if (createdCount === 0) {
-        alert('当前发货记录已经覆盖全部计划数量，无需再填充。');
-    }
-}
-
-
 function addTransactionRow() {
     if (contractProducts.length === 0) {
         alert('没有可用的产品计划');
@@ -386,7 +297,7 @@ function addTransactionRow() {
     }
     
     const template = document.getElementById('transaction-row-template').innerHTML;
-    const html = template.replace(/{index}/g, transactionCount);
+    const html = template.replace('{line}', transactionCount + 1).replace(/{index}/g, transactionCount);
     const container = document.getElementById('transactions-container');
     const tempDiv = document.createElement('div');
     tempDiv.innerHTML = html;
@@ -477,13 +388,10 @@ function reindexTransactions() {
 
 function onTransactionProductSelect(select) {
     const option = select.selectedOptions[0];
-    if (!option || !option.dataset.name) return;
-    
     const row = select.closest('.transaction-row');
-    const refInput = row?.querySelector('.trans-product-ref');
-    if (refInput && option.dataset.productId) {
-        refInput.value = `cp:${option.dataset.productId}`;
-    }
+    const refInput = row.querySelector('.trans-product-ref');
+    refInput.value = option?.dataset.productId ? 'cp:' + option.dataset.productId : '';
+    if (!refInput.value) return;
     row.querySelector('.trans-product-name').value = option.dataset.name || '-';
     row.querySelector('.trans-product-model').value = option.dataset.model || '-';
     row.querySelector('.trans-unit').value = option.dataset.unit || '个';
@@ -610,8 +518,7 @@ function addTransactionRowWithData(data, isExisting = false) {
         ? String(data.contract_product_id)
         : '';
     const matchingOption = Array.from(productSelect.options).find(opt => (
-        (wantedProductId && opt.dataset.productId === wantedProductId)
-        || (!wantedProductId && opt.value === data.product_code)
+        wantedProductId && opt.dataset.productId === wantedProductId && opt.value === data.product_code
     ));
     if (matchingOption) {
         productSelect.selectedIndex = Array.from(productSelect.options).indexOf(matchingOption);
@@ -624,10 +531,8 @@ function addTransactionRowWithData(data, isExisting = false) {
     document.querySelector(`[name="transaction_${index}_handler"]`).value = data.handler;
     document.querySelector(`[name="transaction_${index}_delivery_date"]`).value = data.delivery_date;
     document.querySelector(`[name="transaction_${index}_invoice_date"]`).value = data.invoice_date || '';
-    if (!matchingOption) {
-        const refInput = document.querySelector(`.transaction-row[data-index="${index}"] .trans-product-ref`);
-        if (refInput) refInput.value = data.product_ref || '';
-    }
+    if (data.unit) document.querySelector(`[name="transaction_${index}_unit"]`).value = data.unit;
+    if (!matchingOption && isExisting) showUnmatchedTransaction(productSelect, data.product_code);
     if (data.remark) {
         document.querySelector(`[name="transaction_${index}_remark"]`).value = data.remark;
     }
@@ -644,5 +549,6 @@ function addTransactionRowWithData(data, isExisting = false) {
         row.appendChild(idInput);
     }
 }
+initializeDeliveryProgress();
 </script>
 {% endblock %}

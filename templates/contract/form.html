@@ -275,7 +275,7 @@
         <div class="card-body">
             <div class="row g-3 align-items-stretch">
                 <div class="col-md-4 financial-field field-actual">
-                    <label class="form-label">实收金额（合同总价）</label>
+                    <label class="form-label">约定应收金额</label>
                     <input type="number"
                            class="form-control wide-number-input"
                            id="actual_received_value"
@@ -284,7 +284,7 @@
                            min="0"
                            inputmode="decimal"
                            value="{% if contract and contract.actual_received_value is not none %}{{ '%.2f'|format(contract.actual_received_value) }}{% endif %}">
-                    <div class="form-text">用于回款完成判定，可手动调整。</div>
+                    <div class="form-text">作为回款和开票目标，可手动调整。</div>
                 </div>
                 <div class="col-md-4 financial-field field-total">
                     <label class="form-label">产品总价</label>
@@ -307,7 +307,7 @@
                            min="0"
                            readonly
                            value="{{ '%.2f'|format(contract.discount_value or 0) if contract else '0.00' }}">
-                    <div class="form-text">自动计算：产品总价 - 实收金额（合同总价）。</div>
+                    <div class="form-text">折扣金额按产品总价减去约定应收金额计算。</div>
                 </div>
             </div>
         </div>
@@ -328,6 +328,7 @@
             </div>
         </div>
         <div class="card-body">
+            {% include 'contract/_delivery_progress.html' %}
             <div id="transactions-container">
                 <!-- 发货记录行将通过JS动态添加 -->
             </div>
@@ -338,18 +339,18 @@
     <!-- 回款记录 [v1.3] 新增 -->
     {% if not is_logistics %}
     <div class="card mb-4">
-        <div class="card-header bg-warning text-dark d-flex justify-content-between align-items-center">
-            <h5 class="mb-0"><i class="bi bi-cash"></i> 回款记录</h5>
-            <div class="d-flex gap-2">
-                <button type="button" class="btn btn-light btn-sm" onclick="fillFinalPaymentState()">
-                    <i class="bi bi-magic"></i> 一键填充
-                </button>
+        <div class="card-header bg-warning text-dark d-flex flex-wrap gap-2 justify-content-between align-items-center">
+            <h5 class="mb-0"><i class="bi bi-cash"></i> 回款与开票</h5>
+            <div class="d-flex flex-wrap gap-2">
+                <button type="button" class="btn btn-light btn-sm" id="fill-payment" onclick="fillFinalPaymentState('payment')">补齐回款金额</button>
+                <button type="button" class="btn btn-light btn-sm" id="fill-invoice" onclick="fillFinalPaymentState('invoice')">补齐开票金额</button>
                 <button type="button" class="btn btn-light btn-sm" onclick="addPaymentRow()">
-                    <i class="bi bi-plus"></i> 添加回款
+                    <i class="bi bi-plus"></i> 添加记录
                 </button>
             </div>
         </div>
         <div class="card-body">
+            {% include 'contract/_requirements.html' %}
             <div id="payments-container">
                 <!-- 回款记录行将通过JS动态添加 -->
             </div>
@@ -519,7 +520,7 @@
     <div class="product-row border rounded p-3 mb-3" data-index="{index}">
         <div class="d-flex justify-content-between mb-2 align-items-center">
             <div class="d-flex align-items-center gap-2">
-                <strong>产品 #{index}</strong>
+                <strong>产品 #{line}</strong>
                 <span class="form-text product-match-status" style="font-size: 12px;"></span>
             </div>
             <button type="button" class="btn btn-sm btn-outline-danger" onclick="removeProductRow(this)">
@@ -609,7 +610,7 @@
 <template id="transaction-row-template">
     <div class="transaction-row border rounded p-3 mb-3" data-index="{index}">
         <div class="d-flex justify-content-between mb-2">
-            <strong>发货记录 #{index}</strong>
+            <strong>发货记录 #{line}</strong>
             <div>
                 <button type="button" class="btn btn-sm btn-outline-secondary" onclick="toggleTransactionRow(this)">
                     <i class="bi bi-chevron-up"></i>
@@ -639,7 +640,7 @@
                 <div class="col-md-2">
                     <label class="form-label">数量 *</label>
                     <input type="number" class="form-control trans-qty wide-number-input" name="transaction_{index}_quantity" 
-                           step="0.01" min="0" inputmode="decimal"
+                           step="0.01" min="0.01" inputmode="decimal"
                            required onchange="calculateTransactionTotal(this)">
                 </div>
                 <div class="col-md-2">
@@ -656,8 +657,8 @@
                     <input type="date" class="form-control" name="transaction_{index}_delivery_date" required>
                 </div>
                 <div class="col-md-3">
-                    <label class="form-label">开票日期</label>
-                    <input type="date" class="form-control" name="transaction_{index}_invoice_date">
+                    <label class="form-label">发货记录开票日期</label>
+                    <input type="date" class="form-control" name="transaction_{index}_invoice_date" {% if is_logistics %}readonly{% endif %}>
                 </div>
                 <div class="col-md-3">
                     <label class="form-label">经手人 *</label>
@@ -679,7 +680,7 @@
     <div class="payment-row border rounded p-3 mb-3" data-index="{index}">
         <div class="d-flex justify-content-between mb-2">
             <div class="d-flex align-items-center gap-2 flex-wrap">
-                <strong>回款记录 #{index}</strong>
+                <strong>回款与开票记录 #{line}</strong>
                 <span class="payment-status-flags"></span>
             </div>
             <button type="button" class="btn btn-sm btn-outline-danger" onclick="removePaymentRow(this)">
@@ -727,7 +728,7 @@
                 <input type="text" class="form-control" name="payment_{index}_remark" maxlength="50">
             </div>
             <div class="col-md-8">
-                <div class="form-text mb-0">回款金额、开票金额至少填写一项；两项均填 0 表示不需要回款/开票。</div>
+                <div class="form-text mb-0">回款金额和开票金额至少填一项。金额填 0 不会改变合同的回款或开票要求。</div>
             </div>
         </div>
     </div>
@@ -808,15 +809,15 @@ function applyFinancialUiTweaks() {
     const actualLabel = actualField?.querySelector('.form-label');
     const discountLabel = discountField?.querySelector('.form-label');
     if (totalLabel) totalLabel.textContent = '产品总价';
-    if (actualLabel) actualLabel.textContent = '实收金额（合同总价）';
+    if (actualLabel) actualLabel.textContent = '约定应收金额';
     if (discountLabel) discountLabel.textContent = '折扣金额';
 
     const totalTip = totalField?.querySelector('.form-text');
     const actualTip = actualField?.querySelector('.form-text');
     const discountTip = discountField?.querySelector('.form-text');
     if (totalTip) totalTip.textContent = '默认原价*数量';
-    if (actualTip) actualTip.textContent = '用于回款完成判定，可手动调整';
-    if (discountTip) discountTip.textContent = '自动计算：产品总价 - 实收金额（合同总价）';
+    if (actualTip) actualTip.textContent = '作为回款和开票目标，可手动调整';
+    if (discountTip) discountTip.textContent = '折扣金额按产品总价减去约定应收金额计算';
 }
 
 function toNumber(value, fallback = 0) {
@@ -852,43 +853,91 @@ function getTodayIsoDate() {
 
 function getProductCodeFromRow(row) {
     if (!row) return '';
-    const selectInput = row.querySelector('.product-code-select');
-    const textInput = row.querySelector('.product-code-input');
-    if (selectInput && selectInput.style.display !== 'none' && selectInput.value) {
-        return selectInput.value.trim();
-    }
-    if (textInput && textInput.style.display !== 'none' && textInput.value) {
-        return textInput.value.trim();
-    }
-    return (
-        row.querySelector('[name$="_code"]')?.value
-        || row.querySelector('[name$="_code_select"]')?.value
-        || ''
-    ).trim();
+    const input = row.querySelector('.product-code-input');
+    const select = row.querySelector('.product-code-select');
+    return (input.style.display === 'none' ? select.value : input.value).trim();
 }
 
 function updatePaymentRowStatus(row) {
-    if (!row) return;
+    const payment = row.querySelector('.payment-amount-input');
+    const invoice = row.querySelector('.payment-invoice-amount-input');
+    const paid = Number(payment.value) > 0;
+    const billed = Number(invoice.value) > 0;
+    const paymentDate = row.querySelector('[type="date"]:not([name$="_invoice_date"])');
+    const invoiceDate = row.querySelector('[type="date"][name$="_invoice_date"]');
+    const legacy = row.dataset.legacyInvoice === 'true' && !invoiceDate.disabled;
+    const zeros = payment.value !== '' && invoice.value !== '' && !paid && !billed;
+    invoiceDate.setCustomValidity(invoiceDate.value && !billed && !legacy && !invoiceDate.disabled
+        ? '请同时填写开票金额，或清空开票日期。' : '');
     const flags = row.querySelector('.payment-status-flags');
-    if (!flags) return;
-
-    const paymentAmount = toNumber(row.querySelector('.payment-amount-input')?.value, 0);
-    const invoiceAmount = toNumber(row.querySelector('.payment-invoice-amount-input')?.value, 0);
-    const paymentRaw = row.querySelector('.payment-amount-input')?.value ?? '';
-    const invoiceRaw = row.querySelector('.payment-invoice-amount-input')?.value ?? '';
-    const badges = [];
-
-    if (paymentRaw !== '' && invoiceRaw !== '' && paymentAmount === 0 && invoiceAmount === 0) {
-        badges.push('<span class="badge bg-secondary-subtle text-secondary-emphasis border border-secondary-subtle">不需要回款/开票</span>');
+    flags.replaceChildren();
+    function badge(text, warning = false) {
+        const el = document.createElement('span');
+        el.className = 'badge me-1 ' + (warning ? 'text-bg-warning' : 'text-bg-secondary');
+        el.textContent = text;
+        flags.appendChild(el);
     }
-    if (paymentAmount > 0 && invoiceAmount <= 0) {
-        badges.push('<span class="badge bg-success-subtle text-success-emphasis border border-success-subtle">已回款，未开票</span>');
+    if (paid && !paymentDate.value) badge('回款日期待补', true);
+    if (billed && !invoiceDate.value) badge('开票日期待补', true);
+    if (legacy && !billed && document.getElementById('invoice_waived').value !== '1') {
+        badge('开票金额待核实', true);
     }
-    if (invoiceAmount > 0 && paymentAmount <= 0) {
-        badges.push('<span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle">已开票，未回款</span>');
-    }
+    if (paid && !billed) badge('仅回款');
+    if (billed && !paid) badge('仅开票');
+    if (zeros) badge('零金额记录');
+    return { legacy: legacy && !billed, zeros };
+}
 
-    flags.innerHTML = badges.join(' ');
+function refreshRequirements() {
+    const summary = getCurrentPaymentSummary();
+    const historicalShipment = Array.from(document.querySelectorAll('.transaction-row [name$="_invoice_date"]'))
+        .some(input => input.value);
+    let unknownInvoice = false;
+    let hasInvoiceDate = historicalShipment;
+    document.querySelectorAll('.payment-row').forEach(row => {
+        const { legacy, zeros } = updatePaymentRowStatus(row);
+        if (legacy) unknownInvoice = true;
+        if (legacy && !zeros) hasInvoiceDate = true;
+    });
+    document.getElementById('payment-total').textContent = format2(summary.totalPaymentAmount);
+    document.getElementById('invoice-total').textContent = format2(summary.totalInvoiceAmount);
+    const review = document.getElementById('invoice-review');
+    review.hidden = !(unknownInvoice || historicalShipment) || document.getElementById('invoice_waived').value === '1';
+    review.textContent = historicalShipment
+        ? '发货记录中已有开票日期。上方金额仅统计本区记录，请核对后手动录入，避免重复开票。'
+        : '存在仅有开票日期的历史记录，请先核实开票金额。';
+    for (const kind of ['payment', 'invoice']) {
+        const invoicing = kind === 'invoice';
+        const select = document.getElementById(kind + '_waived');
+        const waived = select.value === '1';
+        const reason = document.getElementById(kind + '_waiver_reason');
+        reason.disabled = !waived;
+        reason.required = waived;
+        reason.setCustomValidity(waived && !reason.value.trim() ? '请填写原因。' : '');
+        document.getElementById(kind + '_reason_group').hidden = !waived;
+        document.getElementById('fill-' + kind).disabled = waived || (invoicing && !review.hidden);
+        const conflict = document.getElementById(kind + '_conflict');
+        const recorded = invoicing ? (summary.totalInvoiceAmount > 0 || hasInvoiceDate) : summary.totalPaymentAmount > 0;
+        conflict.hidden = !(waived && recorded);
+        conflict.textContent = invoicing
+            ? '已有开票金额或历史开票日期，请核实记录或恢复为需要开票。'
+            : '已有回款金额，请核实记录或恢复为需要回款。';
+        select.setCustomValidity(conflict.hidden ? '' : conflict.textContent);
+    }
+}
+
+function initializeRequirements() {
+    const payments = document.getElementById('payments-container');
+    if (!payments) return;
+    const section = payments.closest('.card');
+    section.addEventListener('input', refreshRequirements);
+    section.addEventListener('change', refreshRequirements);
+    const transactions = document.getElementById('transactions-container');
+    transactions.addEventListener('change', refreshRequirements);
+    const observer = new MutationObserver(refreshRequirements);
+    observer.observe(payments, { childList: true });
+    observer.observe(transactions, { childList: true });
+    refreshRequirements();
 }
 
 function clearInvoiceDateWhenUnbilled(row) {
@@ -904,53 +953,9 @@ function clearInvoiceDateWhenUnbilled(row) {
     }
 }
 
-function bindPaymentRowBehavior(row, options = {}) {
-    if (!row || row.dataset.paymentBehaviorBound === 'true') {
-        if (row) {
-            updatePaymentRowStatus(row);
-        }
-        return;
-    }
-
-    row.dataset.paymentBehaviorBound = 'true';
-    const amountInput = row.querySelector('.payment-amount-input');
-    const invoiceAmountInput = row.querySelector('.payment-invoice-amount-input');
-    if (!amountInput || !invoiceAmountInput) {
-        return;
-    }
-
-    const autoFollowLockedOff = options.autoFollowInvoice === false;
-    const initialAutoFollow = Object.prototype.hasOwnProperty.call(options, 'autoFollowInvoice')
-        ? options.autoFollowInvoice
-        : (!invoiceAmountInput.value || invoiceAmountInput.value === amountInput.value);
-    invoiceAmountInput.dataset.autoFollow = initialAutoFollow ? 'true' : 'false';
-    clearInvoiceDateWhenUnbilled(row);
-
-    amountInput.addEventListener('input', () => {
-        if (invoiceAmountInput.dataset.autoFollow === 'true') {
-            invoiceAmountInput.value = amountInput.value;
-        }
-        updatePaymentRowStatus(row);
-    });
-
-    invoiceAmountInput.addEventListener('input', () => {
-        const paymentFilled = amountInput.value !== '';
-        if (autoFollowLockedOff) {
-            invoiceAmountInput.dataset.autoFollow = 'false';
-        } else if (!paymentFilled && invoiceAmountInput.value === '') {
-            invoiceAmountInput.dataset.autoFollow = 'true';
-        } else {
-            invoiceAmountInput.dataset.autoFollow = invoiceAmountInput.value === amountInput.value ? 'true' : 'false';
-        }
-        clearInvoiceDateWhenUnbilled(row);
-        updatePaymentRowStatus(row);
-    });
-
-    invoiceAmountInput.addEventListener('change', () => {
-        clearInvoiceDateWhenUnbilled(row);
-        updatePaymentRowStatus(row);
-    });
-
+function bindPaymentRowBehavior(row) {
+    const invoice = row.querySelector('.payment-invoice-amount-input');
+    invoice.addEventListener('change', () => clearInvoiceDateWhenUnbilled(row));
     updatePaymentRowStatus(row);
 }
 
@@ -961,31 +966,19 @@ function getCurrentProductPlans() {
         if (!code) return;
         products.push({
             index: row.dataset.index,
+            id: row.querySelector('input[type="hidden"][name$="_id"]')?.value || '',
+            key: row,
+            line: Number(row.dataset.index) + 1,
+            ref: 'row:' + row.dataset.index,
             code,
             name: row.querySelector('.product-name-input')?.value || '',
             model: row.querySelector('.product-model-input')?.value || '',
             unit: row.querySelector('.product-unit-input')?.value || 'pcs',
             quantity: round2(row.querySelector('.product-qty')?.value || 0),
-            price: round2(row.querySelector('.product-price-input')?.value || 0),
+            price: round4(row.querySelector('.product-price-input')?.value || 0),
         });
     });
     return products;
-}
-
-function getCurrentTransactionTotalsByProduct() {
-    const totals = new Map();
-    document.querySelectorAll('.transaction-row').forEach(row => {
-        const select = row.querySelector('[name^="transaction_"][name$="_contract_product_id"]');
-        const option = select?.selectedOptions[0];
-        const code = select?.value?.trim();
-        const productRef = row.querySelector('.trans-product-ref')?.value?.trim()
-            || (option?.dataset.productIndex ? `row:${option.dataset.productIndex}` : '')
-            || (code ? `code:${code}` : '');
-        if (!productRef) return;
-        const qty = round2(row.querySelector('.trans-qty')?.value || 0);
-        totals.set(productRef, round2((totals.get(productRef) || 0) + qty));
-    });
-    return totals;
 }
 
 function getCurrentPaymentSummary() {
@@ -1001,68 +994,28 @@ function getCurrentPaymentSummary() {
     };
 }
 
-function fillAllTransactions() {
-    const products = getCurrentProductPlans();
-    if (products.length === 0) {
-        alert('请先添加发货产品计划');
+function fillFinalPaymentState(kind) {
+    refreshRequirements();
+    if (document.getElementById('fill-' + kind).disabled) return;
+    const invoicing = kind === 'invoice';
+    const summary = getCurrentPaymentSummary();
+    const total = document.getElementById('total_value_display').value;
+    const target = round2(document.getElementById('actual_received_value').value || total);
+    const balance = round2(target - (invoicing ? summary.totalInvoiceAmount : summary.totalPaymentAmount));
+    if (balance <= 0) {
+        alert(invoicing ? '没有待补齐的开票金额。' : '没有待补齐的回款金额。');
         return;
     }
 
-    const deliveredMap = getCurrentTransactionTotalsByProduct();
-    const today = getTodayIsoDate();
-    let createdCount = 0;
-
-    products.forEach(product => {
-        const deliveredQty = deliveredMap.get(`row:${product.index}`)
-            || deliveredMap.get(`code:${product.code}`)
-            || 0;
-        const remainingQty = round2(product.quantity - deliveredQty);
-        if (remainingQty <= 0) {
-            return;
-        }
-
-        addTransactionRowWithData({
-            product_code: product.code,
-            quantity: remainingQty,
-            unit: product.unit,
-            price_with_tax: product.price,
-            handler: currentUserDisplayName,
-            delivery_date: today,
-            invoice_date: '',
-            remark: '',
-            product_ref: `row:${product.index}`,
-        });
-        createdCount += 1;
-    });
-
-    if (createdCount === 0) {
-        alert('当前发货记录已经是完全发货状态，无需再填充。');
-    }
-}
-
-function fillFinalPaymentState() {
     const products = getCurrentProductPlans();
-    const paymentSummary = getCurrentPaymentSummary();
-    const totalValue = round2(document.getElementById('total_value_display')?.value || 0);
-    const targetReceivable = round2(document.getElementById('actual_received_value')?.value || totalValue);
-    const remainingPaymentAmount = round2(targetReceivable - paymentSummary.totalPaymentAmount);
-    const remainingInvoiceAmount = round2(targetReceivable - paymentSummary.totalInvoiceAmount);
-
-    if (remainingPaymentAmount <= 0 && remainingInvoiceAmount <= 0) {
-        alert('当前回款与开票已经是最终完成状态，无需再填充。');
-        return;
-    }
-
-    const today = getTodayIsoDate();
-    const defaultProductCode = products.length === 1 ? products[0].code : '';
     addPaymentRowWithData({
-        payment_amount: remainingPaymentAmount > 0 ? remainingPaymentAmount : null,
-        invoice_amount: remainingInvoiceAmount > 0 ? remainingInvoiceAmount : null,
-        payment_date: remainingPaymentAmount > 0 ? today : '',
-        invoice_date: remainingInvoiceAmount > 0 ? today : '',
+        payment_amount: invoicing ? null : balance,
+        invoice_amount: invoicing ? balance : null,
+        payment_date: '',
+        invoice_date: '',
         handler: currentUserDisplayName,
-        remark: '',
-        product_code: defaultProductCode,
+        product_code: products.length === 1 ? products[0].code : '',
+        product_ref: products.length === 1 ? products[0].ref : '',
     });
 }
 
@@ -1111,7 +1064,7 @@ function initContractFinancialInputs() {
 
 function addProductRow() {
     const template = document.getElementById('product-row-template').innerHTML;
-    const html = template.replace(/{index}/g, productCount);
+    const html = template.replace('{line}', productCount + 1).replace(/{index}/g, productCount);
     const container = document.getElementById('products-container');
     const tempDiv = document.createElement('div');
     tempDiv.innerHTML = html;
@@ -1132,7 +1085,6 @@ function removeProductRow(btn) {
     markRemoved('deleted_product_ids', saved?.value);
     row.remove();
     reindexProducts();
-    updateTransactionProductOptions();
 }
 
 function reindexProducts() {
@@ -1201,7 +1153,7 @@ function addTransactionRow() {
     }
     
     const template = document.getElementById('transaction-row-template').innerHTML;
-    const html = template.replace(/{index}/g, transactionCount);
+    const html = template.replace('{line}', transactionCount + 1).replace(/{index}/g, transactionCount);
     const container = document.getElementById('transactions-container');
     const tempDiv = document.createElement('div');
     tempDiv.innerHTML = html;
@@ -1285,115 +1237,48 @@ function reindexTransactions() {
     document.getElementById('transaction_count').value = transactionCount;
 }
 
-function updateTransactionProductOptions(specificIndex = null) {
-    const products = [];
-    document.querySelectorAll('.product-row').forEach(row => {
-        const index = row.dataset.index;
-        let code = '';
-        
-        const selectInput = row.querySelector('.product-code-select');
-        const textInput = row.querySelector('.product-code-input');
-        
-        if (selectInput && selectInput.style.display !== 'none' && selectInput.value) {
-            code = selectInput.value;
-        } else if (textInput && textInput.style.display !== 'none' && textInput.value) {
-            code = textInput.value;
-        } else {
-            const codeInput = row.querySelector(`[name="product_${index}_code"], [name="product_${index}_code_select"]`);
-            code = codeInput?.value || '';
-        }
-        
-        const name = row.querySelector('.product-name-input')?.value || '';
-        const model = row.querySelector('.product-model-input')?.value || '';
-        const unit = row.querySelector('.product-unit-input')?.value || '个';
-        const price = row.querySelector('.product-price-input')?.value || 0;
-        const productId = row.querySelector(`[name="product_${index}_id"]`)?.value || '';
-
-        if (code) {
-            products.push({ index, code, name, model, unit, price, productId });
-        }
-    });
-    
-    const selects = specificIndex !== null 
-        ? [document.querySelector(`[name="transaction_${specificIndex}_contract_product_id"]`)]
-        : document.querySelectorAll('[name^="transaction_"][name$="_contract_product_id"]');
-    
-    selects.forEach(select => {
-        if (!select) return;
-        const currentValue = select.value;
-        const selectedOption = select.selectedOptions[0];
-        const currentProductIndex = selectedOption?.dataset?.productIndex;
-        const currentRef = select.closest('.transaction-row')
-            ?.querySelector('.trans-product-ref')?.value || '';
-        
-        select.innerHTML = '<option value="">-- 选择 --</option>';
-        products.forEach(p => {
-            const option = document.createElement('option');
-            option.value = p.code;
-            option.textContent = `产品 #${Number(p.index) + 1} - ${p.code}`;
-            option.dataset.productIndex = p.index;
-            option.dataset.contractProductId = p.productId;
-            option.dataset.name = p.name;
-            option.dataset.model = p.model;
-            option.dataset.unit = p.unit;
-            option.dataset.price = p.price;
-            select.appendChild(option);
-        });
-        
-        const refProductIndex = currentRef.startsWith('row:')
-            ? currentRef.slice(4)
-            : '';
-        const targetProductIndex = currentProductIndex || refProductIndex;
-        const restoredOption = targetProductIndex
-            ? Array.from(select.options).find(
-                option => option.dataset.productIndex === String(targetProductIndex)
-            )
-            : null;
-        if (restoredOption) {
-            select.selectedIndex = Array.from(select.options).indexOf(restoredOption);
-        } else if (currentValue) {
-            select.value = currentValue;
-        }
-
-        if (select.value) {
-            onTransactionProductSelect(select);
-        }
-    });
+// Preserve the actual plan row through renumbering, even for two unsaved rows with the same code.
+function rebuildProductOptions(select, plans) {
+    const previous = select.selectedOptions[0];
+    const selectedPlan = previous?.planRow;
+    const preserveUnmatched = previous?.dataset.unmatched === 'true';
+    select.replaceChildren(new Option('-- 选择产品 --', ''));
+    for (const p of plans) {
+        const option = new Option('产品 #' + p.line + ' - ' + p.code + ' ' + p.name, p.code);
+        option.dataset.productIndex = p.index;
+        option.dataset.contractProductId = p.id;
+        option.planRow = p.key;
+        select.add(option);
+        if (p.key === selectedPlan && p.code === previous.value) option.selected = true;
+    }
+    if (preserveUnmatched) showUnmatchedTransaction(select, previous.value);
+    return preserveUnmatched;
 }
 
-function onTransactionProductSelect(select) {
-    const option = select.selectedOptions[0];
-    if (!option || !option.dataset.productIndex) return;
-    
-    const productIndex = option.dataset.productIndex;
+function updateTransactionProductOptions(specificIndex = null) {
+    const plans = getCurrentProductPlans();
+    const selects = specificIndex !== null
+        ? [document.querySelector(`[name="transaction_${specificIndex}_contract_product_id"]`)]
+        : document.querySelectorAll('[name^="transaction_"][name$="_contract_product_id"]');
+    for (const select of selects) {
+        if (!select || rebuildProductOptions(select, plans)) continue;
+        onTransactionProductSelect(select, true);
+    }
+    if (specificIndex === null) updateAllPaymentProductOptions();
+}
+
+function onTransactionProductSelect(select, restoring = false) {
     const transRow = select.closest('.transaction-row');
-    const refInput = transRow?.querySelector('.trans-product-ref');
-    if (refInput) {
-        refInput.value = `row:${productIndex}`;
-    }
-    
-    const productRow = document.querySelector(`.product-row[data-index="${productIndex}"]`);
-    if (productRow) {
-        const unit = productRow.querySelector('.product-unit-input').value;
-        const price = productRow.querySelector('.product-price-input').value;
-        const name = productRow.querySelector('.product-name-input').value;
-        const model = productRow.querySelector('.product-model-input').value;
-        
-        // 更新隐藏字段
-        transRow.querySelector('.trans-unit').value = unit;
-        transRow.querySelector('.trans-price').value = price;
-        // 更新显示字段
-        transRow.querySelector('.trans-product-name').value = name || '-';
-        transRow.querySelector('.trans-product-model').value = model || '-';
-        // 更新单位显示（第二行的单位显示框）
-        const unitDisplay = transRow.querySelector('.trans-unit-display');
-        if (unitDisplay) unitDisplay.value = unit;
-        
-        const qtyInput = transRow.querySelector('.trans-qty');
-        if (!qtyInput.value || qtyInput.value == '0') {
-            qtyInput.value = '1';
-        }
-    }
+    const option = select.selectedOptions[0];
+    const productRow = option?.planRow;
+    transRow.querySelector('.trans-product-ref').value = productRow ? 'row:' + option.dataset.productIndex : '';
+    transRow.querySelector('.trans-product-name').value = productRow?.querySelector('.product-name-input').value || '-';
+    transRow.querySelector('.trans-product-model').value = productRow?.querySelector('.product-model-input').value || '-';
+    if (restoring || !productRow) return;
+    transRow.querySelector('.trans-unit').value = productRow.querySelector('.product-unit-input').value;
+    transRow.querySelector('.trans-price').value = productRow.querySelector('.product-price-input').value;
+    const qty = transRow.querySelector('.trans-qty');
+    if (!qty.value) qty.value = '1';
 }
 
 function calculateTransactionTotal(input) {
@@ -1437,7 +1322,7 @@ function toggleProductCodeInput(btn) {
 
 function onProductCodeSelect(select) {
     const option = select.selectedOptions[0];
-    if (!option || !option.value) return;
+    if (!option || !option.value) return updateTransactionProductOptions();
     
     const row = select.closest('.product-row');
     const statusDiv = row.querySelector('.product-match-status');
@@ -1459,7 +1344,7 @@ function onProductCodeSelect(select) {
 
 function onProductCodeInput(input) {
     const code = input.value.trim();
-    if (!code) return;
+    if (!code) return updateTransactionProductOptions();
     
     const row = input.closest('.product-row');
     const statusDiv = row.querySelector('.product-match-status');
@@ -1497,7 +1382,7 @@ function onProductCodeInput(input) {
 // 回款记录管理 [v1.3] 新增
 function addPaymentRow() {
     const template = document.getElementById('payment-row-template').innerHTML;
-    const html = template.replace(/{index}/g, paymentCount);
+    const html = template.replace('{line}', paymentCount + 1).replace(/{index}/g, paymentCount);
     const container = document.getElementById('payments-container');
     const tempDiv = document.createElement('div');
     tempDiv.innerHTML = html;
@@ -1512,64 +1397,11 @@ function addPaymentRow() {
     document.getElementById('payment_count').value = paymentCount;
 }
 
-// [v1.3] 更新回款记录中的对应产品下拉列表 - 从产品计划中选择
 function updatePaymentProductOptions(paymentIndex) {
     const select = document.querySelector(`[name="payment_${paymentIndex}_contract_product_id"]`);
     if (!select) return;
-    const row = select.closest('.payment-row');
-    const currentValue = select.value;
-    const currentRef = row?.querySelector('.payment-product-ref')?.value || '';
-    
-    // 收集所有产品计划
-    const products = [];
-    document.querySelectorAll('.product-row').forEach((row, index) => {
-        const productCodeInput = row.querySelector('.product-code-input');
-        const productCodeSelect = row.querySelector('.product-code-select');
-        const productName = row.querySelector('.product-name-input')?.value || '';
-        const productModel = row.querySelector('.product-model-input')?.value || '';
-        
-        // 获取产品编码（优先从输入框，其次从选择框）
-        let productCode = '';
-        if (productCodeInput && productCodeInput.style.display !== 'none') {
-            productCode = productCodeInput.value;
-        } else if (productCodeSelect) {
-            productCode = productCodeSelect.value;
-        }
-        
-        if (productCode) {
-        products.push({
-            index: index,
-            productCode: productCode,
-            productName: productName,
-            productModel: productModel,
-            productId: row.querySelector(`[name="product_${index}_id"]`)?.value || ''
-        });
-        }
-    });
-    
-    // 更新下拉选项
-    let html = '<option value="">-- 选择产品 --</option>';
-    products.forEach((p, idx) => {
-        const label = p.productName ? `产品 #${p.index} - ${p.productCode} ${p.productName}` : `产品 #${p.index} - ${p.productCode}`;
-        html += `<option value="${p.productCode}" data-product-index="${p.index}" data-contract-product-id="${p.productId}">${label}</option>`;
-    });
-    select.innerHTML = html;
-    const currentProductIndex = currentRef.startsWith('row:')
-        ? currentRef.slice(4)
-        : '';
-    const restoredOption = currentProductIndex
-        ? Array.from(select.options).find(
-            option => option.dataset.productIndex === String(currentProductIndex)
-        )
-        : null;
-    if (restoredOption) {
-        select.selectedIndex = Array.from(select.options).indexOf(restoredOption);
-    } else if (currentValue) {
-        select.value = currentValue;
-    }
-    if (select.value) {
-        onPaymentProductSelect(select);
-    }
+    rebuildProductOptions(select, getCurrentProductPlans());
+    onPaymentProductSelect(select);
 }
 
 function onPaymentProductSelect(select) {
@@ -1591,7 +1423,7 @@ function updateAllPaymentProductOptions() {
 }
 
 function removePaymentRow(btn) {
-    if (confirm('确定要删除这条回款记录吗？')) {
+    if (confirm('确定要删除这条回款与开票记录吗？')) {
         const row = btn.closest('.payment-row');
         markRemoved('deleted_payment_ids', row.dataset.existingId);
         row.remove();
@@ -1603,7 +1435,7 @@ function reindexPayments() {
     const rows = document.querySelectorAll('.payment-row');
     rows.forEach((row, index) => {
         row.dataset.index = index;
-        row.querySelector('strong').textContent = `回款记录 #${index + 1}`;
+        row.querySelector('strong').textContent = `回款与开票记录 #${index + 1}`;
         row.querySelectorAll('input, select').forEach(input => {
             const name = input.name.replace(/payment_\d+_/, `payment_${index}_`);
             input.name = name;
@@ -1909,6 +1741,8 @@ window.onload = function() {
     initDepartmentManager();
     {% endif %}
     applyFinancialUiTweaks();
+    initializeDeliveryProgress();
+    initializeRequirements();
 };
 
 {% if not is_new %}
@@ -2031,9 +1865,11 @@ function loadExistingData() {
     ];
     
     // 先加载所有发货记录，再加载回款记录（因为回款依赖发货记录）
+    {% if not is_logistics %}
     existingPayments.forEach(p => {
         addPaymentRowWithData(p, true);
     });
+    {% endif %}
     
     updateTransactionProductOptions();
     updateContractFinancials();
@@ -2041,7 +1877,7 @@ function loadExistingData() {
 
 function addProductRowWithData(data) {
     const template = document.getElementById('product-row-template').innerHTML;
-    const html = template.replace(/{index}/g, productCount);
+    const html = template.replace('{line}', productCount + 1).replace(/{index}/g, productCount);
     const container = document.getElementById('products-container');
     const tempDiv = document.createElement('div');
     tempDiv.innerHTML = html;
@@ -2128,7 +1964,7 @@ function addProductRowWithData(data) {
 function addTransactionRowWithData(data, isExisting = false) {
     const payload = data || {};
     const template = document.getElementById('transaction-row-template').innerHTML;
-    const html = template.replace(/{index}/g, transactionCount);
+    const html = template.replace('{line}', transactionCount + 1).replace(/{index}/g, transactionCount);
     const container = document.getElementById('transactions-container');
     const tempDiv = document.createElement('div');
     tempDiv.innerHTML = html;
@@ -2159,9 +1995,8 @@ function addTransactionRowWithData(data, isExisting = false) {
             ? String(payload.product_ref).slice(4)
             : '';
         const matchingOption = Array.from(productSelect.options).find(opt => (
-            (wantedProductId && opt.dataset.contractProductId === wantedProductId)
-            || (wantedRowIndex && opt.dataset.productIndex === wantedRowIndex)
-            || (!wantedProductId && !wantedRowIndex && opt.value === payload.product_code)
+            (wantedProductId && opt.dataset.contractProductId === wantedProductId && opt.value === payload.product_code)
+            || (!isExisting && wantedRowIndex && opt.dataset.productIndex === wantedRowIndex)
         ));
         if (matchingOption) {
             productSelect.selectedIndex = Array.from(productSelect.options).indexOf(matchingOption);
@@ -2170,15 +2005,7 @@ function addTransactionRowWithData(data, isExisting = false) {
         }
     }
 
-    if (!productFound && productSelect && payload.product_code) {
-        const option = document.createElement('option');
-        option.value = payload.product_code;
-        option.textContent = `${payload.product_code} (原产品)`;
-        option.selected = true;
-        productSelect.appendChild(option);
-        const refInput = row.querySelector('.trans-product-ref');
-        if (refInput) refInput.value = payload.product_ref || '';
-    }
+    if (!productFound && isExisting) showUnmatchedTransaction(productSelect, payload.product_code);
 
     const qtyInput = row.querySelector(`[name="transaction_${transactionCount}_quantity"]`);
     const priceInput = row.querySelector(`[name="transaction_${transactionCount}_price"]`);
@@ -2187,6 +2014,7 @@ function addTransactionRowWithData(data, isExisting = false) {
     const invoiceDateInput = row.querySelector(`[name="transaction_${transactionCount}_invoice_date"]`);
     const remarkInput = row.querySelector(`[name="transaction_${transactionCount}_remark"]`);
 
+    if (payload.unit) row.querySelector('.trans-unit').value = payload.unit;
     if (qtyInput) qtyInput.value = payload.quantity ?? '';
     if (priceInput) priceInput.value = payload.price_with_tax ?? '';
     if (handlerInput) handlerInput.value = payload.handler || currentUserDisplayName;
@@ -2201,7 +2029,7 @@ function addTransactionRowWithData(data, isExisting = false) {
 function addPaymentRowWithData(data, isExisting = false) {
     const payload = data || {};
     const template = document.getElementById('payment-row-template').innerHTML;
-    const html = template.replace(/{index}/g, paymentCount);
+    const html = template.replace('{line}', paymentCount + 1).replace(/{index}/g, paymentCount);
     const container = document.getElementById('payments-container');
     const tempDiv = document.createElement('div');
     tempDiv.innerHTML = html;
@@ -2278,7 +2106,7 @@ function addPaymentRowWithData(data, isExisting = false) {
             }
         });
     }
-    bindPaymentRowBehavior(row, { autoFollowInvoice: false });
+    bindPaymentRowBehavior(row);
 
     paymentCount++;
     document.getElementById('payment_count').value = paymentCount;

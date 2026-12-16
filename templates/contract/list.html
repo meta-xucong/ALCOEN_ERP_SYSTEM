@@ -56,7 +56,7 @@
                 <input type="text" name="dept_or_manager" class="form-control" placeholder="负责人/部门" value="{{ dept_or_manager }}">
             </div>
 
-            <div class="col-md-3">
+            <div class="col-sm-6 col-md-4 col-xl-2">
                 <div class="dropdown w-100">
                     <button class="btn btn-outline-secondary dropdown-toggle w-100" type="button" data-bs-toggle="dropdown" data-bs-auto-close="outside">
                         发货状态
@@ -77,7 +77,7 @@
                     </div>
                 </div>
             </div>
-            <div class="col-md-3">
+            <div class="col-sm-6 col-md-4 col-xl-2">
                 <div class="dropdown w-100">
                     <button class="btn btn-outline-secondary dropdown-toggle w-100" type="button" data-bs-toggle="dropdown" data-bs-auto-close="outside">
                         回款状态
@@ -102,7 +102,7 @@
                     </div>
                 </div>
             </div>
-            <div class="col-md-3">
+            <div class="col-sm-6 col-md-4 col-xl-2">
                 <div class="dropdown w-100">
                     <button class="btn btn-outline-secondary dropdown-toggle w-100" type="button" data-bs-toggle="dropdown" data-bs-auto-close="outside">
                         开票状态
@@ -127,7 +127,26 @@
                     </div>
                 </div>
             </div>
-            <div class="col-md-3 d-flex gap-2">
+            <div class="col-sm-6 col-md-4 col-xl-2">
+                <select class="form-select" name="status" aria-label="合同状态">
+                    <option value="">全部合同状态</option>
+                    <option value="completed" {% if status == 'completed' %}selected{% endif %}>已完成</option>
+                    <option value="pending" {% if status == 'pending' %}selected{% endif %}>未完成</option>
+                </select>
+            </div>
+            <div class="col-sm-6 col-md-4 col-xl-2">
+                <select class="form-select" name="todo" aria-label="待办事项">
+                    <option value="">待办不限</option>
+                    <option value="delivery_check" {% if todo == 'delivery_check' %}selected{% endif %}>发货待核对</option>
+                    {% if current_user.can_view_financial() %}
+                    <option value="invoice" {% if todo == 'invoice' %}selected{% endif %}>开票待办</option>
+                    <option value="payment_date" {% if todo == 'payment_date' %}selected{% endif %}>回款日期待补</option>
+                    <option value="invoice_date" {% if todo == 'invoice_date' %}selected{% endif %}>开票日期待补</option>
+                    <option value="invoice_amount" {% if todo == 'invoice_amount' %}selected{% endif %}>开票金额待核实</option>
+                    {% endif %}
+                </select>
+            </div>
+            <div class="col-sm-6 col-md-4 col-xl-2 d-flex gap-2 flex-wrap">
                 <button type="submit" class="btn btn-outline-primary">
                     <i class="bi bi-search"></i> 筛选
                 </button>
@@ -135,6 +154,11 @@
                     <i class="bi bi-x-circle"></i> 清空
                 </a>
             </div>
+            {% if current_user.can_view_financial() %}
+            <div class="col-12 form-text">
+                所有计划行发齐，且已完全回款或无需回款，合同即为“已完成”。筛选“开票待办”可查看已完成但仍需开票的合同。
+            </div>
+            {% endif %}
         </form>
     </div>
 </div>
@@ -187,9 +211,14 @@
                             {% set payment_info = contract.get_payment_status_display() %}
                             {% set invoice_info = contract.get_invoice_status_display() %}
                             <div class="d-flex flex-wrap justify-content-center gap-1">
+                                {% set contract_info = contract.get_status_display() %}
+                                <span class="badge {{ contract_info.badge }} status-chip" title="合同状态">{{ contract_info.text }}</span>
                                 <span class="badge {{ delivery_info.badge }} status-chip"><i class="bi bi-box-seam"></i> {{ delivery_info.text }}</span>
                                 <span class="badge {{ payment_info.badge }} status-chip"><i class="bi bi-cash"></i> {{ payment_info.text }}</span>
                                 <span class="badge {{ invoice_info.badge }} status-chip"><i class="bi bi-receipt"></i> {{ invoice_info.text }}</span>
+                                {% for label in contract.follow_ups if label == '发货待核对' or current_user.can_view_financial() %}
+                                <span class="badge bg-warning text-dark status-chip"><i class="bi bi-exclamation-circle"></i> {{ label }}</span>
+                                {% endfor %}
                             </div>
                         </td>
                         <td>{{ contract.created_at.strftime('%Y-%m-%d') }}</td>
@@ -228,7 +257,7 @@
                 <ul class="pagination justify-content-center mb-0">
                     {% if pagination.has_prev %}
                     <li class="page-item">
-                        <a class="page-link" href="{{ url_for('contract.list_contracts', page=pagination.prev_num, contract_no=contract_no, company_name=company_name, dept_or_manager=dept_or_manager, delivery_status=delivery_status_csv, payment_status=payment_status_csv, invoice_status=invoice_status_csv) }}">上一页</a>
+                        <a class="page-link" href="{{ url_for('contract.list_contracts', page=pagination.prev_num, contract_no=contract_no, company_name=company_name, dept_or_manager=dept_or_manager, delivery_status=delivery_status_csv, payment_status=payment_status_csv, invoice_status=invoice_status_csv, status=status, todo=todo) }}">上一页</a>
                     </li>
                     {% endif %}
                     {% for page_num in pagination.iter_pages(left_edge=2, left_current=2, right_current=3, right_edge=2) %}
@@ -237,7 +266,7 @@
                     <li class="page-item active"><span class="page-link">{{ page_num }}</span></li>
                     {% else %}
                     <li class="page-item">
-                        <a class="page-link" href="{{ url_for('contract.list_contracts', page=page_num, contract_no=contract_no, company_name=company_name, dept_or_manager=dept_or_manager, delivery_status=delivery_status_csv, payment_status=payment_status_csv, invoice_status=invoice_status_csv) }}">{{ page_num }}</a>
+                        <a class="page-link" href="{{ url_for('contract.list_contracts', page=page_num, contract_no=contract_no, company_name=company_name, dept_or_manager=dept_or_manager, delivery_status=delivery_status_csv, payment_status=payment_status_csv, invoice_status=invoice_status_csv, status=status, todo=todo) }}">{{ page_num }}</a>
                     </li>
                     {% endif %}
                     {% else %}
@@ -246,7 +275,7 @@
                     {% endfor %}
                     {% if pagination.has_next %}
                     <li class="page-item">
-                        <a class="page-link" href="{{ url_for('contract.list_contracts', page=pagination.next_num, contract_no=contract_no, company_name=company_name, dept_or_manager=dept_or_manager, delivery_status=delivery_status_csv, payment_status=payment_status_csv, invoice_status=invoice_status_csv) }}">下一页</a>
+                        <a class="page-link" href="{{ url_for('contract.list_contracts', page=pagination.next_num, contract_no=contract_no, company_name=company_name, dept_or_manager=dept_or_manager, delivery_status=delivery_status_csv, payment_status=payment_status_csv, invoice_status=invoice_status_csv, status=status, todo=todo) }}">下一页</a>
                     </li>
                     {% endif %}
                 </ul>
@@ -256,10 +285,12 @@
         {% else %}
         <div class="text-center py-5 text-muted">
             <i class="bi bi-inbox fs-1"></i>
-            <p class="mt-3">暂无合同</p>
+            <p class="mt-3">没有符合当前条件的合同</p>
+            {% if current_user.has_permission('contract_create') %}
             <a href="{{ url_for('contract.new_contract') }}" class="btn btn-primary">
-                <i class="bi bi-plus-circle"></i> 创建第一个合同
+                <i class="bi bi-plus-circle"></i> 新增合同
             </a>
+            {% endif %}
         </div>
         {% endif %}
     </div>

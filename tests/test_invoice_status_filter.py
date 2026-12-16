@@ -23,11 +23,12 @@ def _payment(contract, payment, invoice, invoice_date=None):
     ))
 
 
-def test_invoice_filters_match_labels_and_exemption_takes_precedence(app, client, login, base_data):
+def test_invoice_filters_use_explicit_waivers_and_keep_real_invoices(app, client, login, base_data):
     with app.app_context():
         owner = base_data['owner_user_id']
         exempt = _contract('GIFT-ONLY', owner)
-        _payment(exempt, 0, 0)
+        exempt.invoice_waived = True
+        exempt.invoice_waiver_reason = 'Gift'
         exempt_mixed = _contract('GIFT-WITH-INVOICE', owner)
         _payment(exempt_mixed, 0, 0)
         _payment(exempt_mixed, 100, 100, date(2026, 1, 2))
@@ -54,7 +55,9 @@ def test_invoice_filters_match_labels_and_exemption_takes_precedence(app, client
         all_contracts = [exempt, exempt_mixed, exempt_partial, missing_payment, missing_invoice,
                          unpaid, partial, full, legacy]
         expected = {c.id: c.get_invoice_summary()['status'] for c in all_contracts}
-        assert expected[exempt_mixed.id] == expected[exempt_partial.id] == 'not_required'
+        assert expected[exempt.id] == 'not_required'
+        assert expected[exempt_mixed.id] == 'invoiced'
+        assert expected[exempt_partial.id] == 'partial'
         assert expected[missing_payment.id] == expected[missing_invoice.id] == 'not_invoiced'
         for status in ('not_required', 'not_invoiced', 'partial', 'invoiced'):
             filtered = ContractService.get_contract_list(per_page=100, invoice_statuses=[status]).items
@@ -64,7 +67,8 @@ def test_invoice_filters_match_labels_and_exemption_takes_precedence(app, client
     response = client.get('/contract/list?invoice_status=not_required')
     page = response.get_data(as_text=True)
     assert response.status_code == 200
-    assert 'GIFT-ONLY' in page and 'GIFT-WITH-INVOICE' in page
+    assert 'GIFT-ONLY' in page and 'GIFT-WITH-INVOICE' not in page
+    assert 'GIFT-WITH-PARTIAL' not in page
     assert 'NO-INVOICE' not in page and 'FULL-INVOICE' not in page
     assert 'value="not_required" id="invoice-not-required" checked' in page
     response = client.get('/contract/list?invoice_status=not_invoiced')
@@ -81,7 +85,8 @@ def test_exemption_filter_is_preserved_across_pages(app, client, login, base_dat
         for i in range(21):
             contract = _contract(f'EXEMPT-PAGE-{i:02}', base_data['owner_user_id'],
                                  datetime(2026, 1, 1) + timedelta(minutes=i))
-            _payment(contract, 0, 0)
+            contract.invoice_waived = True
+            contract.invoice_waiver_reason = 'Gift'
         db.session.commit()
 
     login(base_data['superadmin_id'])

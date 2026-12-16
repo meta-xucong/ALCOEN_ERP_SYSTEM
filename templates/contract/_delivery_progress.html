@@ -1,0 +1,125 @@
+<div id="delivery-progress" class="mb-3" hidden>
+    <div class="fw-semibold mb-1">发货计划核对</div>
+    <div class="table-responsive">
+        <table class="table table-sm align-middle mb-1">
+            <thead class="table-light text-nowrap">
+                <tr><th>计划行</th><th>产品编码</th><th>产品名称</th><th>型号</th>
+                    <th class="text-end">计划数量</th><th class="text-end">累计发货</th><th>核对结果</th></tr>
+            </thead>
+            <tbody></tbody>
+        </table>
+    </div>
+    <div class="form-text">累计发货包含本次编辑。同一产品有多行计划时，请按行号选择。</div>
+    <div id="delivery-warning" class="small text-danger mt-1" role="alert" hidden></div>
+</div>
+<script>
+// Use row identity for the original excess so unrelated edits to old orders remain possible.
+const savedExcess = new Map();
+
+function readDeliveryProgress() {
+    const plans = getCurrentProductPlans().map(p => ({ ...p, sent: 0, inputs: [] }));
+    const byRef = new Map(plans.map(p => [p.ref, p]));
+    const unmatched = [];
+    const invalid = [];
+    document.querySelectorAll('.transaction-row').forEach((row, i) => {
+        const ref = row.querySelector('.trans-product-ref').value;
+        const select = row.querySelector('select');
+        const input = row.querySelector('.trans-qty');
+        input.setCustomValidity('');
+        const qty = round2(input.value);
+        const plan = byRef.get(ref);
+        if (!plan || plan.code !== select.value) {
+            unmatched.push(i + 1);
+        } else if (qty <= 0) {
+            invalid.push(i + 1);
+        } else {
+            plan.inputs.push(input);
+            plan.sent = round2(plan.sent + qty);
+        }
+    });
+    for (const plan of plans) plan.remaining = round2(plan.quantity - plan.sent);
+    return { plans, unmatched, invalid };
+}
+
+function renderDeliveryProgress() {
+    const { plans, unmatched, invalid } = readDeliveryProgress();
+    const panel = document.getElementById('delivery-progress');
+    const body = panel.querySelector('tbody');
+    body.replaceChildren();
+    panel.hidden = !plans.length && !unmatched.length;
+    const warnings = [];
+    if (unmatched.length) warnings.push('发货记录第 ' + unmatched.join('、') + ' 行未关联计划，请核对。');
+    if (invalid.length) warnings.push('发货记录第 ' + invalid.join('、') + ' 行数量必须大于 0。');
+    for (const plan of plans) {
+        const tr = body.insertRow();
+        const left = plan.remaining;
+        const verdict = plan.quantity <= 0 ? '请核对计划数量'
+            : left < 0 ? '超发 ' + (-left) : left > 0 ? '欠发 ' + left : '已发齐';
+        const values = ['#' + plan.line, plan.code, plan.name || '-', plan.model || '-',
+            plan.quantity + ' ' + plan.unit, plan.sent + ' ' + plan.unit, verdict];
+        values.forEach((value, i) => {
+            const cell = tr.insertCell();
+            cell.textContent = value;
+            if (i === 4 || i === 5) cell.className = 'text-end text-nowrap';
+        });
+        tr.lastElementChild.className = left < 0 || plan.quantity <= 0 ? 'text-danger fw-semibold'
+            : left > 0 ? 'text-warning-emphasis' : 'text-success';
+        if (-left > (savedExcess.get(plan.key) || 0)) {
+            const message = '计划第 ' + plan.line + ' 行超发 ' + (-left) + '，请核对数量和计划行。';
+            warnings.push(message);
+            plan.inputs.at(-1)?.setCustomValidity(message);
+        }
+    }
+    const warning = document.getElementById('delivery-warning');
+    warning.textContent = warnings.join(' ');
+    warning.hidden = !warnings.length;
+    return { plans, needsReview: warnings.length > 0 || plans.some(p => p.remaining < 0 || p.quantity <= 0) };
+}
+
+function initializeDeliveryProgress() {
+    const { plans } = readDeliveryProgress();
+    for (const plan of plans) {
+        if (plan.remaining < 0) savedExcess.set(plan.key, -plan.remaining);
+    }
+    for (const id of ['products-container', 'transactions-container']) {
+        const container = document.getElementById(id);
+        if (!container) continue;
+        container.addEventListener('input', renderDeliveryProgress);
+        container.addEventListener('change', renderDeliveryProgress);
+        new MutationObserver(renderDeliveryProgress).observe(container, { childList: true });
+    }
+    renderDeliveryProgress();
+}
+
+function fillAllTransactions() {
+    const { plans, needsReview } = renderDeliveryProgress();
+    if (!plans.length) return alert('请先添加发货产品计划。');
+    if (needsReview) return alert('请先核对发货计划中的超发、未关联或无效数量，再补齐发货。');
+    const pending = plans.filter(p => p.remaining > 0);
+    if (!pending.length) return alert('所有计划行已发齐。');
+    for (const plan of pending) {
+        addTransactionRowWithData({
+            product_code: plan.code,
+            quantity: plan.remaining,
+            unit: plan.unit,
+            price_with_tax: plan.price,
+            handler: currentUserDisplayName,
+            delivery_date: getTodayIsoDate(),
+            invoice_date: '',
+            remark: '',
+            contract_product_id: plan.id,
+            product_ref: plan.ref,
+        });
+    }
+    renderDeliveryProgress();
+}
+
+function showUnmatchedTransaction(select, code) {
+    const option = new Option('未关联 · ' + (code || '原产品'), code || 'unmatched', true, true);
+    option.disabled = true;
+    option.dataset.unmatched = 'true';
+    select.add(option);
+    select.selectedIndex = option.index;
+    select.closest('.transaction-row').querySelector('.trans-product-ref').value = 'unmatched';
+}
+</script>
