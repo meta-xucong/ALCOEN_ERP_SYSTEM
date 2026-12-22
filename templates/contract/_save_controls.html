@@ -43,10 +43,21 @@ function checkSelection(input) {
     const problem = form.querySelector('#save-problem');
     const latest = problem.querySelector('a');
     latest.href = location.href;
+    // Reveal collapsed rows before the browser focuses an invalid control.
+    form.addEventListener('invalid', event => {
+        const content = event.target.closest('.transaction-content');
+        if (content?.style.display === 'none') {
+            toggleTransactionRow(content.closest('.transaction-row').querySelector('[onclick="toggleTransactionRow(this)"]'));
+        }
+    }, true);
     let saving = false;
     form.addEventListener('submit', async event => {
         event.preventDefault();
         if (saving) return;
+        // Restoring a value need not emit input/change. Recompute before native validation.
+        renderDeliveryProgress();
+        if (form.querySelector('#payments-container')) refreshRequirements();
+        if (!form.reportValidity()) return;
         saving = true;
         const button = form.querySelector('[type="submit"]');
         const original = button.innerHTML;
@@ -86,5 +97,7 @@ function checkSelection(input) {
         button.disabled = false;
         saving = false;
     });
+    // Run the browser checks above after recalculation, including Enter and requestSubmit().
+    form.noValidate = true;
 })(document.currentScript.closest('form'));
 </script>

@@ -304,3 +304,37 @@ def test_duplicate_code_requires_explicit_new_delivery_reference(client, contrac
     _save(client, contract, **fields, transaction_0_contract_product_ref=f"cp:{second.id}")
     assert contract.transactions[0].contract_product_id == second.id
     assert contract.delivery_status == "partial"
+
+
+def test_save_refreshes_cross_field_checks_before_browser_validation(client, contract):
+    """A stale custom error must not block the submit handler from rechecking it."""
+    for path in ("/contract/new", f"/contract/{contract.id}/edit"):
+        html = client.get(path).text
+        handler = html.split("form.addEventListener('submit',", 1)[1]
+        validate = handler.index("form.reportValidity()")
+        assert handler.index("renderDeliveryProgress()") < validate
+        assert handler.index("refreshRequirements()") < validate < handler.index("new FormData(form)")
+        assert "form.noValidate = true" in handler
+
+
+def test_role_specific_contract_edit(client, login, contract, base_data):
+    """Sales and PM edit pages lack the admin department selector."""
+    pm_role = Role(name="PM", code="department_pm", permissions='["contract_view","contract_edit"]', level=50)
+    db.session.add(pm_role)
+    db.session.flush()
+    pm = User(username="pm", real_name="Department PM", role_id=pm_role.id,
+              department_id=base_data["department_id"], password_hash="x", is_active=True,
+              is_superadmin=False, require_password_change=False)
+    db.session.add(pm)
+    db.session.commit()
+    for user_id in (base_data["owner_user_id"], pm.id):
+        login(user_id)
+        page = client.get(f"/contract/{contract.id}/edit")
+        assert page.status_code == 200
+        assert 'id="department-select"' not in page.text
+        guard = "if (document.getElementById('department-select')) initDepartmentManager();"
+        assert page.text.index("initializeRequirements();") < page.text.index(guard)
+    assert 'id="manager-status"' in page.text
+    assert re.search(r'id="manager-input" name="manager"\s+value="Sales Owner"', page.text)
+    _save(client, contract, payment_waived="1", payment_waiver_reason="Sample")
+    assert contract.manager == "Sales Owner" and contract.payment_waived

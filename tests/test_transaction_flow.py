@@ -126,3 +126,34 @@ def test_edit_transaction_route_updates_record(app, client, login, base_data):
         assert updated.unit == "box"
         assert float(updated.price_with_tax) == 120.0
         assert updated.handler == "Initial Handler"
+
+
+def test_catalog_selection_does_not_require_hidden_code_and_preserves_zero_price(
+    app, client, login, base_data
+):
+    from app.models import Transaction
+
+    login(base_data["superadmin_id"])
+    with app.app_context():
+        product_id = _create_product().id
+    values = dict(company_name="Samples", product_select_mode="existing",
+                  product_id=str(product_id), quantity="2", unit="pcs",
+                  price_with_tax="0", delivery_date="2026-04-09")
+    for change in (dict(price_with_tax=""), dict(price_with_tax="-1"),
+                   dict(product_id="0"), dict(product_select_mode="manual", product_code="   ")):
+        assert client.post("/transaction/new", data={**values, **change}).status_code == 200
+    with app.app_context():
+        assert Transaction.query.filter_by(company_name="Samples").count() == 0
+
+    assert client.post("/transaction/new", data=values).status_code == 302
+    with app.app_context():
+        tx = Transaction.query.filter_by(company_name="Samples").one()
+        assert tx.product_code == "TXFLOW-001" and tx.price_with_tax == 0
+        url = f"/transaction/{tx.id}/edit"
+    version = re.search(r'name="edit_version" value="([^"]+)"', client.get(url).text)[1]
+    values.update(edit_version=version, remark="zero-price sample")
+    assert client.post(url, data=values).status_code == 302
+    with app.app_context():
+        tx = Transaction.query.filter_by(company_name="Samples").one()
+        assert tx.product_id == product_id and tx.price_with_tax == 0
+        assert tx.remark == "zero-price sample"

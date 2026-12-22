@@ -121,7 +121,7 @@
                             </a>
                         </div>
                         {% endif %}
-                        <input type="file" class="form-control" name="report_file_{{ attachment.id }}" id="report-file-{{ attachment.id }}" accept="image/*,application/pdf" {% if not can_inspect %}disabled{% endif %} onchange="markReportSelected({{ attachment.id }}, this)">
+                        <input type="file" class="form-control" name="report_file_{{ attachment.id }}" id="report-file-{{ attachment.id }}" accept="image/*,application/pdf" {% if not can_inspect %}disabled{% endif %} onchange="checkAllFilled()">
                     </div>
                     <div class="col-lg-3">
                         <label class="form-label">备注</label>
@@ -172,14 +172,6 @@ function hasReport(attachmentId) {
         return true;
     }
     return row.dataset.hasReport === '1';
-}
-
-function markReportSelected(attachmentId, input) {
-    const row = document.getElementById('attachment-row-' + attachmentId);
-    if (row) {
-        row.dataset.hasReport = input.files && input.files.length > 0 ? '1' : row.dataset.hasReport;
-    }
-    checkAllFilled();
 }
 
 function setResult(attachmentId, result) {
