@@ -85,7 +85,7 @@ def new_transaction():
                     product_name = product.product_name
                     product_model = product.product_model
                     product_type = product.product_type
-                    price = form.price_with_tax.data or product.default_price
+                    price = form.price_with_tax.data
                     product_id = product.id
                 else:
                     flash('选择的产品不存在', 'error')
@@ -183,13 +183,22 @@ def edit_transaction(id):
         try:
             require_current_version(transaction, request.form.get('edit_version'))
             # 编辑时不自动创建新产品，只更新交易记录
-            product = ProductService.find_product_by_code(form.product_code.data)
-            product_id = product.id if product else transaction.product_id
+            if form.product_select_mode.data == 'existing':
+                product = ProductService.get_product_by_id(form.product_id.data)
+                if not product:
+                    raise ValueError('选择的产品不存在，请重新选择')
+                product_code = product.product_code
+            else:
+                product_code = form.product_code.data.strip()
+                product = ProductService.find_product_by_code(product_code)
+            product_id = product.id if product else (
+                transaction.product_id if product_code == transaction.product_code else None
+            )
             
             data = {
                 'company_name': form.company_name.data,
                 'product_id': product_id,
-                'product_code': form.product_code.data,
+                'product_code': product_code,
                 'product_name': form.product_name.data,
                 'product_model': form.product_model.data,
                 'product_type': form.product_type.data,

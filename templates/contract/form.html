@@ -164,7 +164,7 @@
                     {% else %}
                     <input type="text" class="form-control" value="{{ current_user_dept }}" disabled>
                     <input type="hidden" name="department" value="{{ current_user_dept }}">
-                    <div class="form-text text-success"><i class="bi bi-check-circle"></i> 鑷姩鍖归厤鎮ㄧ殑閮ㄩ棬</div>
+                    <div class="form-text text-success"><i class="bi bi-check-circle"></i> 自动匹配您的部门</div>
                     {% endif %}
                     {% else %}
                     {# 总经理和超级管理员：保持原有逻辑 #}
@@ -200,17 +200,20 @@
                     <input type="hidden" name="manager" value="{{ current_user_manager }}">
                     <div class="form-text text-success"><i class="bi bi-check-circle"></i> 自动匹配您的姓名</div>
                     {% elif is_pm %}
-                    {# 部门PM：负责人自动匹配，但允许下拉选择 #}
+                    {% set pm_manager = contract.manager if contract and contract.manager else current_user_manager %}
                     <div class="input-group input-group-sm">
                         <select class="form-select" id="manager-select" style="display: block;"
                                 onchange="onManagerSelect(this)">
-                            <option value="{{ current_user_manager }}" selected>{{ current_user_manager }}（本人）</option>
-                              {% for mgr in pm_managers %}
-                              <option value="{{ mgr }}">{{ mgr }}</option>
+                            <option value="{{ current_user_manager }}" {% if pm_manager == current_user_manager %}selected{% endif %}>{{ current_user_manager }}（本人）</option>
+                            {% if pm_manager != current_user_manager and pm_manager not in pm_managers %}
+                            <option value="{{ pm_manager }}" selected>{{ pm_manager }}</option>
+                            {% endif %}
+                            {% for mgr in pm_managers if mgr != current_user_manager %}
+                            <option value="{{ mgr }}" {% if pm_manager == mgr %}selected{% endif %}>{{ mgr }}</option>
                             {% endfor %}
                         </select>
                         <input type="text" class="form-control" id="manager-input" name="manager"
-                               value="{{ current_user_manager }}"
+                               value="{{ pm_manager }}"
                                placeholder="输入新负责人" style="display: none;"
                                onchange="onManagerInput(this)">
                         <button type="button" class="btn btn-outline-secondary"
@@ -218,8 +221,8 @@
                             <i class="bi bi-keyboard"></i>
                         </button>
                     </div>
-                    <div class="form-text text-success" style="font-size: 11px;">
-                        <i class="bi bi-check-circle"></i> 默认本人，可选择其他
+                    <div class="form-text text-success" id="manager-status" style="font-size: 11px;">
+                        <i class="bi bi-check-circle"></i> 可选择负责人或手动输入
                     </div>
                     {% else %}
                     {# 总经理和超级管理员：保持原有逻辑 #}
@@ -1135,7 +1138,8 @@ function syncProductTypeField(row, value, readOnly = false, requiredOverride = n
     const isReadOnly = readOnly && !!input.value;
     input.readOnly = isReadOnly;
     input.dataset.productTypeReadonly = isReadOnly ? 'true' : 'false';
-    input.required = requiredOverride === null ? !isReadOnly : requiredOverride;
+    const unchanged = row.dataset.savedCode && getProductCodeFromRow(row) === row.dataset.savedCode;
+    input.required = !unchanged && (requiredOverride === null ? !isReadOnly : requiredOverride);
 }
 
 function onProductTypeInput(input) {
@@ -1448,10 +1452,10 @@ function reindexPayments() {
 // 部门与负责人映射数据
 const departmentManagers = {
     {% for dept in departments %}
-    '{{ dept.name }}': [
+    {{ dept.name|tojson }}: [
         {% for mgr in managers %}
         {% if mgr.startswith(dept.name + ' - ') %}
-        '{{ mgr.split(' - ')[1] }}'{% if not loop.last %},{% endif %}
+        {{ mgr.split(' - ', 1)[1]|tojson }}{% if not loop.last %},{% endif %}
         {% endif %}
         {% endfor %}
     ]{% if not loop.last %},{% endif %}
@@ -1514,6 +1518,11 @@ function toggleManagerInput(btn) {
     }
 }
 
+function setManagerOptions(select, managers) {
+    select.replaceChildren(new Option('-- 选择负责人 --', ''));
+    for (const manager of managers) select.add(new Option(manager, manager));
+}
+
 function onDepartmentSelect(select) {
     const deptName = select.value;
     const input = document.getElementById('department-input');
@@ -1521,7 +1530,7 @@ function onDepartmentSelect(select) {
     const managerSelect = document.getElementById('manager-select');
     
     if (!deptName) {
-        managerSelect.innerHTML = '<option value="">-- 选择负责人 --</option>';
+        setManagerOptions(managerSelect, []);
         return;
     }
     
@@ -1530,11 +1539,7 @@ function onDepartmentSelect(select) {
     
     // 更新负责人下拉列表
     const managers = departmentManagers[deptName] || [];
-    let html = '<option value="">-- 选择负责人 --</option>';
-    managers.forEach(mgr => {
-        html += `<option value="${mgr}">${mgr}</option>`;
-    });
-    managerSelect.innerHTML = html;
+    setManagerOptions(managerSelect, managers);
 }
 
 function onPmDepartmentSelect(select) {
@@ -1545,14 +1550,10 @@ function onPmDepartmentSelect(select) {
 
     const managers = departmentManagers[deptName] || [];
     const preferredManager = managerInput?.value || initialPmManager || '';
-    let html = '<option value="">-- 閫夋嫨璐熻矗浜?--</option>';
-    managers.forEach(mgr => {
-        html += `<option value="${mgr}">${mgr}</option>`;
-    });
+    setManagerOptions(managerSelect, managers);
     if (preferredManager && !managers.includes(preferredManager)) {
-        html += `<option value="${preferredManager}">${preferredManager}</option>`;
+        managerSelect.add(new Option(preferredManager, preferredManager));
     }
-    managerSelect.innerHTML = html;
     if (preferredManager) {
         managerSelect.value = preferredManager;
         if (managerInput) managerInput.value = preferredManager;
@@ -1580,15 +1581,11 @@ function onDepartmentInput(input) {
         statusDiv.innerHTML = '<span class="text-success"><i class="bi bi-check-circle"></i> 已匹配现有部门</span>';
         // 更新负责人列表
         const managers = departmentManagers[deptName] || [];
-        let html = '<option value="">-- 选择负责人 --</option>';
-        managers.forEach(mgr => {
-            html += `<option value="${mgr}">${mgr}</option>`;
-        });
-        managerSelect.innerHTML = html;
+        setManagerOptions(managerSelect, managers);
     } else {
         statusDiv.innerHTML = '<span class="text-warning"><i class="bi bi-info-circle"></i> 新部门，请填写负责人</span>';
         // 清空负责人列表
-        managerSelect.innerHTML = '<option value="">-- 选择负责人 --</option>';
+        setManagerOptions(managerSelect, []);
     }
 }
 
@@ -1736,19 +1733,21 @@ window.onload = function() {
     {% else %}
     loadExistingData();
     initContractFinancialInputs();
-    // 初始化部门负责人联动
-    initDepartmentManager();
     {% endif %}
     applyFinancialUiTweaks();
     initializeDeliveryProgress();
     initializeRequirements();
+    {% if not is_new %}
+    // 销售经理的部门固定，部门 PM 使用独立的部门选择器。
+    if (document.getElementById('department-select')) initDepartmentManager();
+    {% endif %}
 };
 
 {% if not is_new %}
 // 初始化部门负责人显示
 function initDepartmentManager() {
-    const dept = '{{ contract.department if contract and contract.department else '' }}';
-    const mgr = '{{ contract.manager if contract and contract.manager else '' }}';
+    const dept = {{ (contract.department or '')|tojson }};
+    const mgr = {{ (contract.manager or '')|tojson }};
     
     if (dept && dept !== 'None') {
         const deptSelect = document.getElementById('department-select');
@@ -1893,6 +1892,7 @@ function addProductRowWithData(data) {
     }
     
     const select = row.querySelector('.product-code-select');
+    if (data.id) row.dataset.savedCode = data.product_code;
     let matchedInDropdown = false;
     
     for (let opt of select.options) {
@@ -1913,7 +1913,7 @@ function addProductRowWithData(data) {
         toggleProductCodeInput(toggleBtn);
         const input = row.querySelector('.product-code-input');
         input.value = data.product_code;
-        statusDiv.innerHTML = '<span class="text-warning"><i class="bi bi-info-circle"></i> 新产品</span>';
+        statusDiv.textContent = '历史产品';
         row.dataset.productMatched = 'false';
     }
     

@@ -42,13 +42,13 @@
                         <label class="form-label">产品选择方式</label>
                         <div class="btn-group w-100" role="group">
                             <input type="radio" class="btn-check" name="product_select_mode" 
-                                   id="mode_existing" value="existing" checked>
+                                   id="mode_existing" value="existing" {% if form.product_select_mode.data != 'manual' %}checked{% endif %}>
                             <label class="btn btn-outline-primary" for="mode_existing">
                                 <i class="bi bi-collection"></i> 从产品库选择
                             </label>
                             
                             <input type="radio" class="btn-check" name="product_select_mode" 
-                                   id="mode_manual" value="manual">
+                                   id="mode_manual" value="manual" {% if form.product_select_mode.data == 'manual' %}checked{% endif %}>
                             <label class="btn btn-outline-secondary" for="mode_manual">
                                 <i class="bi bi-pencil"></i> 手动输入
                             </label>
@@ -60,6 +60,9 @@
                         <div class="mb-3">
                             {{ form.product_id.label(class="form-label") }}
                             {{ form.product_id(class="form-select") }}
+                            {% for error in form.product_id.errors %}
+                            <div class="invalid-feedback d-block">{{ error }}</div>
+                            {% endfor %}
                             <div class="form-text">
                                 <a href="{{ url_for('product.new_product') }}" target="_blank">
                                     <i class="bi bi-plus-circle"></i> 产品库中没有？点击添加
@@ -69,10 +72,13 @@
                     </div>
                     
                     <!-- 手动输入（隐藏） -->
-                    <div id="manual_product_section" style="display: none;">
+                    <div id="manual_product_section" hidden>
                         <div class="mb-3">
                             {{ form.product_code.label(class="form-label") }}
                             {{ form.product_code(class="form-control", id="manual_product_code") }}
+                            {% for error in form.product_code.errors %}
+                            <div class="invalid-feedback d-block">{{ error }}</div>
+                            {% endfor %}
                             <div class="form-text" id="code_hint"></div>
                         </div>
                     </div>
@@ -229,113 +235,84 @@
 
 {% block extra_js %}
 <script>
-// 产品选择方式切换
-document.querySelectorAll('input[name="product_select_mode"]').forEach(radio => {
-    radio.addEventListener('change', function() {
-        if (this.value === 'existing') {
-            document.getElementById('existing_product_section').style.display = 'block';
-            document.getElementById('manual_product_section').style.display = 'none';
-            document.getElementById('product_id').required = true;
-            document.getElementById('manual_product_code').required = false;
-        } else {
-            document.getElementById('existing_product_section').style.display = 'none';
-            document.getElementById('manual_product_section').style.display = 'block';
-            document.getElementById('product_id').required = false;
-            document.getElementById('manual_product_code').required = true;
+const library = document.getElementById('product_id');
+const manual = document.getElementById('manual_product_code');
+const display = document.getElementById('display_product_code');
+const priceHint = document.getElementById('price_hint');
+const codeHint = document.getElementById('code_hint');
+const fields = ['product_name', 'product_model', 'product_type', 'price_input'].map(id => document.getElementById(id));
+let lookup = 0;
+
+// Validate and submit only the visible way of choosing the product.
+function syncProductMode() {
+    const fromLibrary = document.getElementById('mode_existing').checked;
+    document.getElementById('existing_product_section').hidden = !fromLibrary;
+    document.getElementById('manual_product_section').hidden = fromLibrary;
+    library.disabled = !fromLibrary;
+    library.required = fromLibrary;
+    manual.disabled = fromLibrary;
+    manual.required = !fromLibrary;
+    display.value = fromLibrary ? (library.selectedOptions[0]?.dataset.code || '') : manual.value;
+    ++lookup;
+}
+
+async function lookupProduct(fromLibrary, fill = true) {
+    const key = fromLibrary ? library.value : manual.value.trim();
+    const hint = fromLibrary ? priceHint : codeHint;
+    const request = ++lookup;
+    const previous = fields.map(field => field.value);
+    hint.textContent = '';
+    if (!key) return;
+    try {
+        const response = await fetch(fromLibrary
+            ? '/product/api/' + encodeURIComponent(key)
+            : '/product/api/check-code?code=' + encodeURIComponent(key));
+        if (!response.ok) throw new Error();
+        const result = await response.json();
+        if (request !== lookup) return;
+        const product = fromLibrary ? result : result.product;
+        if (!product) {
+            hint.textContent = '新产品编码，新增交易时会自动创建产品。';
+            return;
         }
+        if (fromLibrary) {
+            library.selectedOptions[0].dataset.code = product.product_code;
+            display.value = product.product_code;
+        }
+        if (!fill) return;
+        const values = [product.product_name, product.product_model, product.product_type, product.default_price];
+        fields.forEach((field, index) => {
+            if (field.value === previous[index] && (index !== 3 || values[index] != null)) {
+                field.value = values[index] ?? '';
+            }
+        });
+        hint.textContent = '已匹配产品 ' + product.product_code + '，可修改当前交易信息。';
+    } catch {
+        if (request === lookup) hint.textContent = '产品信息加载失败，请核对后再保存。';
+    }
+}
+
+if (library.options[0]?.value === '0') library.options[0].value = '';
+document.querySelectorAll('input[name="product_select_mode"]').forEach(radio => {
+    radio.addEventListener('change', () => {
+        syncProductMode();
+        if (!library.disabled && library.value) lookupProduct(true, false);
     });
 });
-
-// 选择产品编码后自动填充信息
-document.getElementById('product_id').addEventListener('change', function() {
-    const productId = this.value;
-    if (productId && productId !== '0') {
-        fetch(`/product/api/${productId}`)
-            .then(response => response.json())
-            .then(data => {
-                // 填充产品信息
-                document.getElementById('display_product_code').value = data.product_code || '';
-                document.getElementById('product_name').value = data.product_name || '';
-                document.getElementById('product_model').value = data.product_model || '';
-                document.getElementById('product_type').value = data.product_type || '';
-                
-                // 填充单价（如果存在）
-                if (data.default_price) {
-                    document.getElementById('price_input').value = data.default_price;
-                }
-                
-                // 更新提示
-                document.getElementById('price_hint').innerHTML = 
-                    `<span class="text-success">
-                        <i class="bi bi-check-circle"></i> 
-                        已选择产品编码: ${data.product_code}
-                     </span>
-                     <span class="text-muted ms-2">（可修改上方信息）</span>`;
-            })
-            .catch(error => {
-                console.error('Error:', error);
-            });
-    } else {
-        // 清空
-        document.getElementById('display_product_code').value = '';
-        document.getElementById('product_name').value = '';
-        document.getElementById('product_model').value = '';
-        document.getElementById('product_type').value = '';
-    }
+library.addEventListener('change', () => {
+    display.value = '';
+    lookupProduct(true);
 });
-
-// 手动输入产品编码时，失去焦点后检查是否存在
-let productCodeExists = false;
-document.getElementById('manual_product_code').addEventListener('blur', function() {
-    const code = this.value.trim();
-    if (code) {
-        // 同步到显示区域
-        document.getElementById('display_product_code').value = code;
-        
-        fetch(`/product/api/check-code?code=${encodeURIComponent(code)}`)
-            .then(response => response.json())
-            .then(data => {
-                productCodeExists = data.exists;
-                if (data.exists) {
-                    // 编码已存在，自动填充现有产品信息
-                    document.getElementById('code_hint').innerHTML = 
-                        `<span class="text-info">
-                            <i class="bi bi-info-circle"></i> 
-                            该产品编码已存在，下方信息已自动填充，您可以修改
-                         </span>`;
-                    
-                    // 自动填充现有产品信息
-                    if (data.product) {
-                        document.getElementById('product_name').value = data.product.product_name || '';
-                        document.getElementById('product_model').value = data.product.product_model || '';
-                        document.getElementById('product_type').value = data.product.product_type || '';
-                        if (data.product.default_price) {
-                            document.getElementById('price_input').value = data.product.default_price;
-                        }
-                    }
-                } else {
-                    // 新编码
-                    document.getElementById('code_hint').innerHTML = 
-                        `<span class="text-warning">
-                            <i class="bi bi-plus-circle"></i> 
-                            新产品编码，保存时将自动创建产品
-                         </span>`;
-                }
-            })
-            .catch(error => {
-                console.error('Error:', error);
-            });
-    }
+manual.addEventListener('input', () => {
+    ++lookup;
+    display.value = manual.value;
+    codeHint.textContent = '';
 });
-
-// 手动输入时同步到显示区域
-document.getElementById('manual_product_code').addEventListener('input', function() {
-    document.getElementById('display_product_code').value = this.value;
+manual.addEventListener('change', () => lookupProduct(false));
+window.addEventListener('pageshow', () => {
+    syncProductMode();
+    if (!library.disabled && library.value) lookupProduct(true, false);
 });
-
-// 页面加载时初始化
-if (document.getElementById('manual_product_code').value) {
-    document.getElementById('display_product_code').value = document.getElementById('manual_product_code').value;
-}
+syncProductMode();
 </script>
 {% endblock %}

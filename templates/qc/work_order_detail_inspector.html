@@ -251,7 +251,7 @@
                                    id="report-file-{{ attachment.id }}"
                                    accept="image/*,application/pdf"
                                    {% if not can_inspect %}disabled{% endif %}
-                                   onchange="markReportSelected({{ attachment.id }}, this)">
+                                   onchange="checkAllFilled()">
                         </div>
                         <small class="text-muted">
                             {% if attachment.attach_type in ['drawing', 'qc_material'] %}
@@ -332,14 +332,6 @@ function hasReport(attachmentId) {
         return true;
     }
     return row.dataset.hasReport === '1';
-}
-
-function markReportSelected(attachmentId, input) {
-    const row = document.getElementById('attachment-row-' + attachmentId);
-    if (row) {
-        row.dataset.hasReport = input.files && input.files.length > 0 ? '1' : row.dataset.hasReport;
-    }
-    checkAllFilled();
 }
 
 function setResult(attachmentId, result) {

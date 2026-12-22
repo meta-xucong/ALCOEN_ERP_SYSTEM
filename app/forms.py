@@ -1,6 +1,6 @@
 from flask_wtf import FlaskForm
 from wtforms import StringField, FloatField, DateField, TextAreaField, SubmitField, SelectField, FileField, RadioField, HiddenField
-from wtforms.validators import DataRequired, Optional, NumberRange, Length
+from wtforms.validators import DataRequired, InputRequired, Optional, NumberRange, Length
 
 
 class ProductForm(FlaskForm):
@@ -261,7 +261,7 @@ class TransactionForm(FlaskForm):
     
     product_id = SelectField('产品编码 *', coerce=int, validators=[Optional()])
     
-    product_code = StringField('产品编码 *', validators=[DataRequired(), Length(max=50)])
+    product_code = StringField('产品编码 *', validators=[Optional(), Length(max=50)])
     
     product_name = StringField('产品名称', validators=[Optional(), Length(max=100)])
     product_model = StringField('产品型号', validators=[Optional(), Length(max=100)])
@@ -269,7 +269,7 @@ class TransactionForm(FlaskForm):
     
     quantity = FloatField('数量 *', validators=[DataRequired(), NumberRange(min=0)], render_kw={'step': '0.01'})
     unit = StringField('单位 *', validators=[DataRequired(), Length(max=20)])
-    price_with_tax = FloatField('含税单价 *', validators=[DataRequired(), NumberRange(min=0)], render_kw={'step': '0.01'})
+    price_with_tax = FloatField('含税单价 *', validators=[InputRequired(message='请输入含税单价'), NumberRange(min=0)], render_kw={'step': '0.01'})
     
     delivery_date = DateField('发货日期 *', validators=[DataRequired()], format='%Y-%m-%d', render_kw={'type': 'date'})
     invoice_date = DateField('开票日期', validators=[Optional()], format='%Y-%m-%d', render_kw={'type': 'date'})
@@ -279,6 +279,16 @@ class TransactionForm(FlaskForm):
     remark = TextAreaField('备注', validators=[Optional(), Length(max=500)], render_kw={'rows': 3})
     
     submit = SubmitField('保存')
+
+    def validate(self, extra_validators=None):
+        valid = super().validate(extra_validators=extra_validators)
+        if self.product_select_mode.data == 'existing' and not self.product_id.data:
+            self.product_id.errors.append('请选择产品编码')
+            return False
+        if self.product_select_mode.data == 'manual' and not (self.product_code.data or '').strip():
+            self.product_code.errors.append('请输入产品编码')
+            return False
+        return valid
 
 
 class StatementGeneratorForm(FlaskForm):
