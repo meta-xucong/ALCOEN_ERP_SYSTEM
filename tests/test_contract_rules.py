@@ -1,4 +1,5 @@
 """Regression tests for independent obligations, reminders and shipment reconciliation."""
+import re
 from datetime import date
 
 import pytest
@@ -41,6 +42,26 @@ def _save(client, contract, *, logistics=False, error=None, **fields):
 
 def _matching(**filters):
     return {c.id for c in ContractService.get_contract_list(**filters).items}
+
+
+def test_waiver_reasons_validate_current_values_on_create_and_edit(client, contract):
+    """A restored value may arrive without an input event to clear a custom error."""
+    for path in ("/contract/new", f"/contract/{contract.id}/edit"):
+        page = client.get(path)
+        assert page.status_code == 200
+        assert "reason.setCustomValidity" not in page.text
+        for kind in ("payment", "invoice"):
+            field = page.text.split(f'name="{kind}_waiver_reason"', 1)[1].split(">", 1)[0]
+            pattern = re.search(r'pattern="([^"]+)"', field)[1]
+            assert not re.fullmatch(pattern, " \u3000 ")
+            assert re.fullmatch(pattern, "测试样品")
+
+    fields = dict(payment_waived="1", invoice_waived="1", payment_waiver_reason="测试样品")
+    _save(client, contract, **fields, invoice_waiver_reason="\u3000", error="开票")
+    assert not contract.payment_waived and not contract.invoice_waived
+    _save(client, contract, **fields, invoice_waiver_reason="免费样品")
+    assert contract.payment_waiver_reason == "测试样品"
+    assert contract.invoice_waiver_reason == "免费样品"
 
 
 def test_waive_payment_only_restore_and_keep_audit(client, contract):

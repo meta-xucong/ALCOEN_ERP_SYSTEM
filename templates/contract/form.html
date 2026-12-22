@@ -913,7 +913,6 @@ function refreshRequirements() {
         const reason = document.getElementById(kind + '_waiver_reason');
         reason.disabled = !waived;
         reason.required = waived;
-        reason.setCustomValidity(waived && !reason.value.trim() ? '请填写原因。' : '');
         document.getElementById(kind + '_reason_group').hidden = !waived;
         document.getElementById('fill-' + kind).disabled = waived || (invoicing && !review.hidden);
         const conflict = document.getElementById(kind + '_conflict');
