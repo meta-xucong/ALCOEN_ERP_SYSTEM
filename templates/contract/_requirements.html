@@ -9,7 +9,8 @@
         </select>
         <div class="mt-2" id="{{ kind }}_reason_group" {% if not waived %}hidden{% endif %}>
             <label class="form-label" for="{{ kind }}_waiver_reason">不需要{{ label }}的原因 *</label>
-            <input class="form-control" id="{{ kind }}_waiver_reason" name="{{ kind }}_waiver_reason"
+            <input type="text" class="form-control" id="{{ kind }}_waiver_reason" name="{{ kind }}_waiver_reason"
+                   pattern=".*\S.*" title="不需要{{ label }}的原因不能只填空格"
                    maxlength="300" value="{{ (contract|attr(kind ~ '_waiver_reason') or '') if waived else '' }}"
                    {% if waived %}required{% else %}disabled{% endif %}>
         </div>
